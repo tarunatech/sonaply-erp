@@ -1237,7 +1237,7 @@ app.post("/api/purchases", async (req, res) => {
 
       // Upsert stock in batches: select specific matching batch by ID to prevent quantity multiplication across duplicate lots
       const existingBatchRes = await client.query(
-        "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+        "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
         [product_name, finalBatchNumber],
       );
 
@@ -1329,10 +1329,14 @@ app.put("/api/purchases/:id", async (req, res) => {
         dateChanged
       ) {
         // 1. Revert old stock addition on single matching batch by ID
-        if (oldPurchase.batch_number && oldPurchase.product_name) {
+        if (oldPurchase.product_name) {
+          const oldBatchNo =
+            oldPurchase.batch_number && String(oldPurchase.batch_number).trim()
+              ? String(oldPurchase.batch_number).trim()
+              : "0";
           const oldBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
-            [oldPurchase.product_name, oldPurchase.batch_number],
+            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+            [oldPurchase.product_name, oldBatchNo],
           );
           if (oldBatchRes.rows.length > 0) {
             await client.query(
@@ -1343,10 +1347,12 @@ app.put("/api/purchases/:id", async (req, res) => {
         }
 
         // 2. Apply new stock addition on single matching batch by ID
-        if (newBatch && newProduct) {
+        if (newProduct) {
+          const finalNewBatch =
+            newBatch && String(newBatch).trim() ? String(newBatch).trim() : "0";
           const newBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
-            [newProduct, newBatch],
+            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+            [newProduct, finalNewBatch],
           );
 
           if (newBatchRes.rows.length > 0) {
@@ -1359,7 +1365,7 @@ app.put("/api/purchases/:id", async (req, res) => {
               `INSERT INTO batches 
               (product_name, category, batch_number, supplier, quantity, available_qty, date) 
               VALUES ($1, $2, $3, $4, $5, $5, $6)`,
-              [newProduct, newCategory, newBatch, newSupplier, newQty, newDate],
+              [newProduct, newCategory, finalNewBatch, newSupplier, newQty, newDate],
             );
           }
         }
@@ -1399,17 +1405,33 @@ app.delete("/api/purchases/:id", async (req, res) => {
       );
       if (purchaseRes.rows.length > 0) {
         const p = purchaseRes.rows[0];
-        if (p.batch_number && p.product_name) {
+        if (p.product_name) {
+          const batchNo =
+            p.batch_number && String(p.batch_number).trim()
+              ? String(p.batch_number).trim()
+              : "0";
           const targetBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
-            [p.product_name, p.batch_number],
+            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+            [p.product_name, batchNo],
           );
           if (targetBatchRes.rows.length > 0) {
             await client.query(
               "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
               [p.quantity, targetBatchRes.rows[0].id],
             );
+          } else {
+            const anyBatchRes = await client.query(
+              "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) ORDER BY date DESC, id DESC LIMIT 1",
+              [p.product_name],
+            );
+            if (anyBatchRes.rows.length > 0) {
+              await client.query(
+                "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
+                [p.quantity, anyBatchRes.rows[0].id],
+              );
+            }
           }
+          await resolveNegativeStock(p.product_name, client);
         }
         await client.query("DELETE FROM purchases WHERE id = $1", [id]);
       }

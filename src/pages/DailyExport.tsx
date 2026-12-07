@@ -6,6 +6,7 @@ import {
   exportCSV,
   deleteSale,
   deletePurchase,
+  updateBatch,
   deleteBatch,
   getSalesReturns,
   getChallans,
@@ -1923,8 +1924,19 @@ export default function DailyExport() {
         } else if (t.source === "sale") {
           await deleteSale(t.id);
         } else if (t.source === "batch") {
-          await deleteBatch(t.id);
+          const targetBatch = allBatches.find((b) => b.id === t.id);
+          if (targetBatch) {
+            await updateBatch(t.id, {
+              quantity: Number(targetBatch.quantity || 0) - Number(t.qty || 0),
+              availableQty: Number(targetBatch.availableQty || 0) - Number(t.qty || 0),
+              date: targetBatch.date,
+            });
+          } else {
+            await deleteBatch(t.id);
+          }
         }
+
+        window.dispatchEvent(new CustomEvent("erp-stock-updated"));
 
         toast({
           title: "Transaction Deleted",
