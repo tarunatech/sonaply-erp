@@ -189,9 +189,22 @@ export interface ChallanNote {
 const API_URL = "/api";
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const currentUser = getCurrentUser();
+  const userHeaders: Record<string, string> = {};
+  if (currentUser) {
+    if (currentUser.id) userHeaders["x-user-id"] = String(currentUser.id);
+    const userIdentifier = currentUser.email || currentUser.name;
+    if (userIdentifier) userHeaders["x-username"] = encodeURIComponent(String(userIdentifier));
+    if (currentUser.role) userHeaders["x-user-role"] = encodeURIComponent(String(currentUser.role));
+  }
+
   const res = await fetch(`${API_URL}${path}`, {
     ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
+    headers: {
+      "Content-Type": "application/json",
+      ...userHeaders,
+      ...options.headers,
+    },
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({ error: "Unknown error" }));
