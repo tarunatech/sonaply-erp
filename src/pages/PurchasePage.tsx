@@ -292,10 +292,26 @@ export default function PurchasePage() {
   }, [purchases]);
 
   const uniqueProducts = useMemo(() => {
+    const productBatchesMap = new Map<string, StockBatch[]>();
+    allBatches.forEach(b => {
+      const key = (b.productName || '').toLowerCase().trim();
+      if (!key) return;
+      const arr = productBatchesMap.get(key) || [];
+      arr.push(b);
+      productBatchesMap.set(key, arr);
+    });
+
+    const isProductInactive = (name: string) => {
+      const key = name.toLowerCase().trim();
+      const batches = productBatchesMap.get(key);
+      if (!batches || batches.length === 0) return false;
+      return batches.every(b => b.status?.toLowerCase() === 'inactive');
+    };
+
     const list = new Set<string>();
-    purchases.forEach(p => { if (p.productName) list.add(p.productName); });
-    allBatches.forEach(b => { if (b.productName) list.add(b.productName); });
-    allProducts.forEach(pr => { if (pr.name) list.add(pr.name); });
+    purchases.forEach(p => { if (p.productName && !isProductInactive(p.productName)) list.add(p.productName); });
+    allBatches.forEach(b => { if (b.productName && !isProductInactive(b.productName)) list.add(b.productName); });
+    allProducts.forEach(pr => { if (pr.name && !isProductInactive(pr.name)) list.add(pr.name); });
     return Array.from(list).sort();
   }, [purchases, allBatches, allProducts]);
 

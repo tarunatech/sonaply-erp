@@ -2948,21 +2948,9 @@ export default function DailyExport() {
                             </div>
                           </TableCell>
                           <TableCell className="text-right">
-                            {t.source === "purchase" || t.source === "batch" ? (
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="h-8 w-8 text-destructive hover:text-red-700 hover:bg-red-50"
-                                onClick={() => handleDeleteTransaction(t)}
-                                title="Delete Transaction & Revert Stock"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </Button>
-                            ) : (
-                              <span className="text-[11px] text-muted-foreground italic px-2">
-                                System-locked
-                              </span>
-                            )}
+                            <span className="text-[11px] text-muted-foreground italic px-2">
+                              System-locked
+                            </span>
                           </TableCell>
                         </TableRow>
                       );

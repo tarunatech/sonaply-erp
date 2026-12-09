@@ -4,11 +4,17 @@ const compression = require("compression");
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 const db = require("./db");
+const { ensureAuditLogsTable, logAudit } = require("./auditLogger");
 
 const app = express();
+app.set("trust proxy", 1);
 app.use(compression());
 app.use(cors());
 app.use(express.json());
+
+ensureAuditLogsTable().catch((err) => {
+  console.error("Audit logs table initialization failed:", err.message);
+});
 
 const PORT = process.env.PORT || 5000;
 
@@ -379,6 +385,15 @@ app.post("/api/login", async (req, res) => {
     ]);
     const user = result.rows[0];
     if (user && user.password === password) {
+      await logAudit(req, {
+        module: "auth",
+        action: "LOGIN",
+        entityType: "user",
+        entityId: user.id,
+        entityName: user.email || user.username,
+        summary: `User ${user.email || user.username} logged in`,
+        actor: { id: user.id, email: user.email, username: user.username, role: user.role },
+      });
       res.json({
         id: user.id,
         username: user.username,
@@ -386,8 +401,77 @@ app.post("/api/login", async (req, res) => {
         role: user.role,
       });
     } else {
+      await logAudit(req, {
+        module: "auth",
+        action: "LOGIN_FAILED",
+        entityType: "user",
+        entityName: email || null,
+        summary: `Failed login attempt for ${email || "unknown"}`,
+        actor: { username: email || null },
+      });
       res.status(401).json({ error: "Invalid credentials" });
     }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Audit Logs ---
+app.get("/api/audit-logs", async (req, res) => {
+  try {
+    const {
+      module,
+      action,
+      userId,
+      search,
+      startDate,
+      endDate,
+      limit = 100,
+      offset = 0,
+    } = req.query;
+    const conditions = [];
+    const params = [];
+    let idx = 1;
+
+    if (module) {
+      conditions.push(`module = $${idx++}`);
+      params.push(module);
+    }
+    if (action) {
+      conditions.push(`action = $${idx++}`);
+      params.push(action);
+    }
+    if (userId) {
+      conditions.push(`user_id = $${idx++}`);
+      params.push(String(userId));
+    }
+    if (startDate) {
+      conditions.push(`created_at >= $${idx++}::date`);
+      params.push(startDate);
+    }
+    if (endDate) {
+      conditions.push(`created_at < ($${idx++}::date + INTERVAL '1 day')`);
+      params.push(endDate);
+    }
+    if (search && String(search).trim()) {
+      conditions.push(
+        `(COALESCE(username, '') ILIKE $${idx} OR COALESCE(entity_name, '') ILIKE $${idx} OR COALESCE(entity_id, '') ILIKE $${idx} OR COALESCE(summary, '') ILIKE $${idx})`,
+      );
+      params.push(`%${String(search).trim()}%`);
+      idx++;
+    }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+    const parsedOffset = Math.max(parseInt(offset, 10) || 0, 0);
+
+    params.push(parsedLimit, parsedOffset);
+    const result = await db.query(
+      `SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC, id DESC LIMIT $${idx++} OFFSET $${idx++}`,
+      params,
+    );
+    res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -423,6 +507,15 @@ app.post("/api/challan-notes", async (req, res) => {
        RETURNING *`,
       [note.trim(), status, createdBy || null],
     );
+    await logAudit(req, {
+      module: "challan_notes",
+      action: "CREATE",
+      entityType: "challan_note",
+      entityId: result.rows[0].id,
+      entityName: note.trim().slice(0, 80),
+      summary: `Created challan note`,
+      newData: result.rows[0],
+    });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -452,6 +545,15 @@ app.patch("/api/challan-notes/:id", async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Note not found" });
     }
+    await logAudit(req, {
+      module: "challan_notes",
+      action: "UPDATE",
+      entityType: "challan_note",
+      entityId: result.rows[0].id,
+      entityName: result.rows[0].note ? String(result.rows[0].note).slice(0, 80) : null,
+      summary: `Updated challan note (${result.rows[0].status})`,
+      newData: result.rows[0],
+    });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -468,6 +570,15 @@ app.delete("/api/challan-notes/:id", async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Note not found" });
     }
+    await logAudit(req, {
+      module: "challan_notes",
+      action: "DELETE",
+      entityType: "challan_note",
+      entityId: id,
+      entityName: result.rows[0].note ? String(result.rows[0].note).slice(0, 80) : null,
+      summary: `Deleted challan note`,
+      oldData: result.rows[0],
+    });
     res.json({ success: true, deleted: result.rows[0] });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -491,6 +602,15 @@ app.post("/api/products", async (req, res) => {
       "INSERT INTO products (name, category, size, barcode) VALUES ($1, $2, $3, $4) RETURNING *",
       [name, category, size, barcode],
     );
+    await logAudit(req, {
+      module: "products",
+      action: "CREATE",
+      entityType: "product",
+      entityId: result.rows[0].id,
+      entityName: result.rows[0].name,
+      summary: `Created product ${result.rows[0].name}`,
+      newData: result.rows[0],
+    });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1120,6 +1240,16 @@ app.post("/api/batches", async (req, res) => {
       );
     }
 
+    await logAudit(req, {
+      module: "stock",
+      action: "CREATE",
+      entityType: "batch",
+      entityId: result.rows[0].id,
+      entityName: `${result.rows[0].product_name || ""} (Batch: ${result.rows[0].batch_number || "0"})`.trim(),
+      summary: `Created stock batch for ${result.rows[0].product_name} (Batch: ${result.rows[0].batch_number || "0"}, Qty: ${result.rows[0].available_qty})`,
+      newData: result.rows[0],
+    });
+
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1141,6 +1271,10 @@ app.put("/api/batches/:id", async (req, res) => {
     .join(", ");
   const values = Object.values(fields);
   try {
+    const existingRes = await db.query("SELECT * FROM batches WHERE id = $1", [
+      id,
+    ]);
+    const oldBatch = existingRes.rows[0] || null;
     const result = await db.query(
       `UPDATE batches SET ${setClause} WHERE id = $${values.length + 1} RETURNING *`,
       [...values, id],
@@ -1163,7 +1297,20 @@ app.put("/api/batches/:id", async (req, res) => {
         );
       }
     }
-    res.json(result.rows[0]);
+    const updatedBatch = result.rows[0];
+    if (updatedBatch) {
+      await logAudit(req, {
+        module: "stock",
+        action: "UPDATE",
+        entityType: "batch",
+        entityId: updatedBatch.id,
+        entityName: `${updatedBatch.product_name || ""} (Batch: ${updatedBatch.batch_number || "0"})`.trim(),
+        summary: `Updated stock batch ${updatedBatch.product_name} (Batch: ${updatedBatch.batch_number || "0"})`,
+        oldData: oldBatch,
+        newData: updatedBatch,
+      });
+    }
+    res.json(updatedBatch);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1172,7 +1319,22 @@ app.put("/api/batches/:id", async (req, res) => {
 app.delete("/api/batches/:id", async (req, res) => {
   const { id } = req.params;
   try {
-    await db.query("DELETE FROM batches WHERE id = $1", [id]);
+    const deletedRes = await db.query(
+      "DELETE FROM batches WHERE id = $1 RETURNING *",
+      [id],
+    );
+    if (deletedRes.rows[0]) {
+      const b = deletedRes.rows[0];
+      await logAudit(req, {
+        module: "stock",
+        action: "DELETE",
+        entityType: "batch",
+        entityId: id,
+        entityName: `${b.product_name || ""} (Batch: ${b.batch_number || "0"})`.trim(),
+        summary: `Deleted stock batch ${b.product_name} (Batch: ${b.batch_number || "0"})`,
+        oldData: b,
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1267,6 +1429,16 @@ app.post("/api/purchases", async (req, res) => {
       await resolveNegativeStock(product_name, client);
 
       return result.rows[0];
+    });
+
+    await logAudit(req, {
+      module: "purchases",
+      action: "CREATE",
+      entityType: "purchase",
+      entityId: createdPurchase.id,
+      entityName: `${createdPurchase.product_name || ""} - ${createdPurchase.supplier_name || ""}`.trim(),
+      summary: `Created purchase: ${createdPurchase.quantity} x ${createdPurchase.product_name} from ${createdPurchase.supplier_name || "Unknown"} (Batch: ${createdPurchase.batch_number || "0"})`,
+      newData: createdPurchase,
     });
 
     res.json(createdPurchase);
@@ -1383,12 +1555,22 @@ app.put("/api/purchases/:id", async (req, res) => {
       // Resolve any negative stock across batches of this product
       await resolveNegativeStock(newProduct, client);
 
-      return { row: result.rows[0] };
+      return { row: result.rows[0], oldPurchase };
     });
 
     if (txResult.notFound) {
       return res.status(404).json({ error: "Purchase not found" });
     }
+    await logAudit(req, {
+      module: "purchases",
+      action: "UPDATE",
+      entityType: "purchase",
+      entityId: txResult.row.id,
+      entityName: `${txResult.row.product_name || ""} - ${txResult.row.supplier_name || ""}`.trim(),
+      summary: `Updated purchase: ${txResult.row.quantity} x ${txResult.row.product_name} from ${txResult.row.supplier_name || "Unknown"}`,
+      oldData: txResult.oldPurchase,
+      newData: txResult.row,
+    });
     res.json(txResult.row);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -1398,6 +1580,7 @@ app.put("/api/purchases/:id", async (req, res) => {
 app.delete("/api/purchases/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    let deletedPurchase = null;
     await db.withTransaction(async (client) => {
       const purchaseRes = await client.query(
         "SELECT * FROM purchases WHERE id = $1",
@@ -1405,6 +1588,7 @@ app.delete("/api/purchases/:id", async (req, res) => {
       );
       if (purchaseRes.rows.length > 0) {
         const p = purchaseRes.rows[0];
+        deletedPurchase = p;
         if (p.product_name) {
           const batchNo =
             p.batch_number && String(p.batch_number).trim()
@@ -1436,6 +1620,17 @@ app.delete("/api/purchases/:id", async (req, res) => {
         await client.query("DELETE FROM purchases WHERE id = $1", [id]);
       }
     });
+    if (deletedPurchase) {
+      await logAudit(req, {
+        module: "purchases",
+        action: "DELETE",
+        entityType: "purchase",
+        entityId: id,
+        entityName: `${deletedPurchase.product_name || ""} - ${deletedPurchase.supplier_name || ""}`.trim(),
+        summary: `Deleted purchase: ${deletedPurchase.quantity} x ${deletedPurchase.product_name} from ${deletedPurchase.supplier_name || "Unknown"}`,
+        oldData: deletedPurchase,
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -2036,6 +2231,16 @@ app.put("/api/sales/classify-order", async (req, res) => {
       }
     });
 
+    await logAudit(req, {
+      module: "sales",
+      action: "UPDATE",
+      entityType: "order_classification",
+      entityId: orderNo || challanNo || (Array.isArray(salesIds) ? salesIds.join(",") : null),
+      entityName: orderNo || challanNo || null,
+      summary: `Classified ${orderNo || challanNo || "order"} as ${isOrderBool ? "Order" : "Direct"}`,
+      newData: { orderNo, challanNo, salesIds, isOrder: isOrderBool },
+    });
+
     res.json({ success: true, isOrder: isOrderBool });
   } catch (err) {
     console.error("Failed to classify order:", err.message);
@@ -2408,6 +2613,17 @@ app.post("/api/sales/bulk", async (req, res) => {
       return salesList;
     });
 
+    const firstSale = createdSales[0];
+    await logAudit(req, {
+      module: "sales",
+      action: "CREATE",
+      entityType: "sale_bulk",
+      entityId: firstSale ? firstSale.order_no : null,
+      entityName: firstSale ? `${firstSale.order_no} - ${firstSale.customer}` : null,
+      summary: `Created bulk sale ${firstSale?.order_no || ""} for ${firstSale?.customer || "Unknown"} (${createdSales.length} item(s))`,
+      newData: createdSales,
+    });
+
     res.json(createdSales);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2583,6 +2799,16 @@ app.post("/api/sales", async (req, res) => {
       }
 
       return saleRow;
+    });
+
+    await logAudit(req, {
+      module: "sales",
+      action: "CREATE",
+      entityType: "sale",
+      entityId: createdSale.id,
+      entityName: `${createdSale.order_no || ""} - ${createdSale.customer || ""} (${createdSale.product || ""})`.trim(),
+      summary: `Created sale ${createdSale.order_no || ""}: ${createdSale.ordered_qty} x ${createdSale.product} for ${createdSale.customer}`,
+      newData: createdSale,
     });
 
     res.json(createdSale);
@@ -3167,13 +3393,24 @@ app.put("/api/sales/:id", async (req, res) => {
           `UPDATE sales SET ${setClause}, updated_at = CURRENT_TIMESTAMP WHERE id = $${values.length + 1} RETURNING *`,
           [...values, id],
         );
-        return result.rows[0];
+        return { updated: result.rows[0], oldSale: sale };
       } else {
-        return sale;
+        return { updated: sale, oldSale: sale };
       }
     });
 
-    res.json(updatedSale);
+    await logAudit(req, {
+      module: "sales",
+      action: "UPDATE",
+      entityType: "sale",
+      entityId: updatedSale.updated.id,
+      entityName: `${updatedSale.updated.order_no || ""} - ${updatedSale.updated.customer || ""} (${updatedSale.updated.product || ""})`.trim(),
+      summary: `Updated sale ${updatedSale.updated.order_no || ""}: ${updatedSale.updated.product} for ${updatedSale.updated.customer}`,
+      oldData: updatedSale.oldSale,
+      newData: updatedSale.updated,
+    });
+
+    res.json(updatedSale.updated);
   } catch (err) {
     if (err.statusCode) {
       return res.status(err.statusCode).json({ error: err.message });
@@ -3185,7 +3422,13 @@ app.put("/api/sales/:id", async (req, res) => {
 app.delete("/api/sales/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    let deletedSale = null;
     await db.withTransaction(async (client) => {
+      const existingSaleRes = await client.query(
+        "SELECT * FROM sales WHERE id = $1",
+        [id],
+      );
+      deletedSale = existingSaleRes.rows[0] || null;
       // Fetch associated non-cancelled challans to restore their stock
       const challansRes = await client.query(
         "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE",
@@ -3234,6 +3477,18 @@ app.delete("/api/sales/:id", async (req, res) => {
       await client.query("DELETE FROM sales WHERE id = $1", [id]);
     });
 
+    if (deletedSale) {
+      await logAudit(req, {
+        module: "sales",
+        action: "DELETE",
+        entityType: "sale",
+        entityId: id,
+        entityName: `${deletedSale.order_no || ""} - ${deletedSale.customer || ""} (${deletedSale.product || ""})`.trim(),
+        summary: `Deleted sale ${deletedSale.order_no || ""}: ${deletedSale.ordered_qty} x ${deletedSale.product} for ${deletedSale.customer}`,
+        oldData: deletedSale,
+      });
+    }
+
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3244,6 +3499,7 @@ app.delete("/api/sales/:id", async (req, res) => {
 app.put("/api/sales/:id/confirm", async (req, res) => {
   const { id } = req.params;
   try {
+    let confirmedSale = null;
     await db.withTransaction(async (client) => {
       const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
         id,
@@ -3254,6 +3510,7 @@ app.put("/api/sales/:id/confirm", async (req, res) => {
         throw err;
       }
       const sale = saleRes.rows[0];
+      confirmedSale = sale;
       if (sale.status !== "Pending") {
         const err = new Error(
           `Cannot confirm a sale with status: ${sale.status}`,
@@ -3271,6 +3528,18 @@ app.put("/api/sales/:id/confirm", async (req, res) => {
         [id],
       );
     });
+    if (confirmedSale) {
+      await logAudit(req, {
+        module: "sales",
+        action: "CONFIRM",
+        entityType: "sale",
+        entityId: id,
+        entityName: `${confirmedSale.order_no || ""} - ${confirmedSale.customer || ""} (${confirmedSale.product || ""})`.trim(),
+        summary: `Confirmed sale ${confirmedSale.order_no || ""} for ${confirmedSale.customer}`,
+        oldData: { status: confirmedSale.status },
+        newData: { status: "Confirmed" },
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -3340,10 +3609,21 @@ app.put("/api/sales/:id/deliver", async (req, res) => {
         [lastBatchNo || batchNo || "0", challan.id],
       );
 
-      return { success: true, status: newStatus };
+      return { success: true, status: newStatus, sale };
     });
 
-    res.json(result);
+    await logAudit(req, {
+      module: "sales",
+      action: "DELIVER",
+      entityType: "sale",
+      entityId: id,
+      entityName: `${result.sale.order_no || ""} - ${result.sale.customer || ""} (${result.sale.product || ""})`.trim(),
+      summary: `Delivered sale ${result.sale.order_no || ""} for ${result.sale.customer} (${result.status})`,
+      oldData: { status: result.sale.status },
+      newData: { status: result.status },
+    });
+
+    res.json({ success: true, status: result.status });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -3401,6 +3681,16 @@ app.post("/api/sales-returns", async (req, res) => {
       await resolveNegativeStock(product_name, client);
 
       return result.rows[0];
+    });
+
+    await logAudit(req, {
+      module: "sales_returns",
+      action: "CREATE",
+      entityType: "sales_return",
+      entityId: createdReturn.id,
+      entityName: `${createdReturn.client_name || ""} - ${createdReturn.product_name || ""}`.trim(),
+      summary: `Created sales return: ${createdReturn.quantity} x ${createdReturn.product_name} from ${createdReturn.client_name}`,
+      newData: createdReturn,
     });
 
     res.json(createdReturn);
@@ -3489,10 +3779,21 @@ app.put("/api/sales-returns/:id", async (req, res) => {
       }
       await resolveNegativeStock(finalProduct, client);
 
-      return result.rows[0];
+      return { updated: result.rows[0], oldReturn };
     });
 
-    res.json(updatedReturn);
+    await logAudit(req, {
+      module: "sales_returns",
+      action: "UPDATE",
+      entityType: "sales_return",
+      entityId: updatedReturn.updated.id,
+      entityName: `${updatedReturn.updated.client_name || ""} - ${updatedReturn.updated.product_name || ""}`.trim(),
+      summary: `Updated sales return: ${updatedReturn.updated.quantity} x ${updatedReturn.updated.product_name} from ${updatedReturn.updated.client_name}`,
+      oldData: updatedReturn.oldReturn,
+      newData: updatedReturn.updated,
+    });
+
+    res.json(updatedReturn.updated);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -3501,6 +3802,7 @@ app.put("/api/sales-returns/:id", async (req, res) => {
 app.delete("/api/sales-returns/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    let deletedReturn = null;
     await db.withTransaction(async (client) => {
       const existingRes = await client.query(
         "SELECT * FROM sales_returns WHERE id = $1",
@@ -3512,6 +3814,7 @@ app.delete("/api/sales-returns/:id", async (req, res) => {
         throw err;
       }
       const oldReturn = existingRes.rows[0];
+      deletedReturn = oldReturn;
       const oldQty = Number(oldReturn.quantity || 0);
       const oldProduct = oldReturn.product_name;
       const oldBatch = isBatchSpecified(oldReturn.batch_no)
@@ -3526,6 +3829,17 @@ app.delete("/api/sales-returns/:id", async (req, res) => {
       await client.query("DELETE FROM sales_returns WHERE id = $1", [id]);
       await reconcileAllProductStocks(oldProduct, client);
     });
+    if (deletedReturn) {
+      await logAudit(req, {
+        module: "sales_returns",
+        action: "DELETE",
+        entityType: "sales_return",
+        entityId: id,
+        entityName: `${deletedReturn.client_name || ""} - ${deletedReturn.product_name || ""}`.trim(),
+        summary: `Deleted sales return: ${deletedReturn.quantity} x ${deletedReturn.product_name} from ${deletedReturn.client_name}`,
+        oldData: deletedReturn,
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -3656,6 +3970,16 @@ app.post("/api/challans", async (req, res) => {
       return result.rows[0];
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "CREATE",
+      entityType: "challan",
+      entityId: createdChallan.id,
+      entityName: `${createdChallan.challan_no || ""} - ${createdChallan.customer || ""} (${createdChallan.product || ""})`.trim(),
+      summary: `Created challan ${createdChallan.challan_no}: ${createdChallan.quantity} x ${createdChallan.product} for ${createdChallan.customer}`,
+      newData: createdChallan,
+    });
+
     res.json(createdChallan);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -3733,10 +4057,21 @@ app.put("/api/challans/deliver/:id", async (req, res) => {
         [lastBatchNo || batchNo || "0", id],
       );
 
-      return { success: true };
+      return { success: true, challan };
     });
 
-    res.json(result);
+    await logAudit(req, {
+      module: "challans",
+      action: "DELIVER",
+      entityType: "challan",
+      entityId: id,
+      entityName: `${result.challan.challan_no || ""} - ${result.challan.customer || ""} (${result.challan.product || ""})`.trim(),
+      summary: `Delivered challan ${result.challan.challan_no}: ${result.challan.quantity} x ${result.challan.product} for ${result.challan.customer}`,
+      oldData: { status: result.challan.status },
+      newData: { status: "Delivered" },
+    });
+
+    res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -3822,6 +4157,16 @@ app.put("/api/challans/:id", async (req, res) => {
         `UPDATE challans SET ${setClause} WHERE id = $${values.length + 1} RETURNING *`,
         [...values, id],
       );
+      await logAudit(req, {
+        module: "challans",
+        action: "UPDATE",
+        entityType: "challan",
+        entityId: id,
+        entityName: `${result.rows[0]?.challan_no || ""} - ${result.rows[0]?.customer || ""}`.trim(),
+        summary: `Updated challan ${result.rows[0]?.challan_no || id}`,
+        oldData: challan,
+        newData: result.rows[0],
+      });
       res.json(result.rows[0]);
     } else {
       res.json(challan);
@@ -4499,6 +4844,15 @@ app.put("/api/orders/group/:orderNo", async (req, res) => {
     const result = await db.withTransaction(async (client) => {
       return await handleOrderGroupUpdate(orderNo, req.body, client);
     });
+    await logAudit(req, {
+      module: "sales",
+      action: "UPDATE",
+      entityType: "order_group",
+      entityId: orderNo,
+      entityName: `${orderNo} - ${req.body.customer || req.body.client_name || ""}`.trim(),
+      summary: `Updated order group ${orderNo} for ${req.body.customer || req.body.client_name || "customer"}`,
+      newData: req.body,
+    });
     res.json(result);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -5104,20 +5458,32 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
       }
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "UPDATE",
+      entityType: "challan_group",
+      entityId: challanNumber,
+      entityName: `${challanNumber} - ${finalCustomer || ""}`.trim(),
+      summary: `Updated challan group ${challanNumber} for ${finalCustomer || "customer"}`,
+      newData: req.body,
+    });
+
     res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
-async function handleCancelChallanGroup(challanNumber, res) {
+async function handleCancelChallanGroup(req, challanNumber, res) {
   try {
+    let cancelledItems = [];
     await db.withTransaction(async (client) => {
       const existingRes = await client.query(
         "SELECT * FROM challans WHERE challan_no = $1",
         [challanNumber],
       );
       const existingItems = existingRes.rows;
+      cancelledItems = existingItems;
       if (existingItems.length === 0) {
         const err = new Error("Challan not found");
         err.statusCode = 404;
@@ -5262,6 +5628,16 @@ async function handleCancelChallanGroup(challanNumber, res) {
       }
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "CANCEL",
+      entityType: "challan_group",
+      entityId: challanNumber,
+      entityName: `${challanNumber} - ${cancelledItems[0]?.customer || ""}`.trim(),
+      summary: `Cancelled challan group ${challanNumber} (${cancelledItems.length} item(s))`,
+      oldData: cancelledItems,
+    });
+
     res.json({ success: true });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -5269,11 +5645,11 @@ async function handleCancelChallanGroup(challanNumber, res) {
 }
 
 app.put("/api/challans/group/:challanNumber/cancel", async (req, res) => {
-  await handleCancelChallanGroup(req.params.challanNumber, res);
+  await handleCancelChallanGroup(req, req.params.challanNumber, res);
 });
 
 app.put("/api/challans/cancel/:challanNumber", async (req, res) => {
-  await handleCancelChallanGroup(req.params.challanNumber, res);
+  await handleCancelChallanGroup(req, req.params.challanNumber, res);
 });
 
 // Cancel a pending delivery group (from the Pending Deliveries page)
@@ -5424,6 +5800,15 @@ app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
           );
         }
       }
+    });
+
+    await logAudit(req, {
+      module: "challans",
+      action: "CANCEL",
+      entityType: "pending_order_group",
+      entityId: groupKey,
+      entityName: groupKey,
+      summary: `Cancelled pending delivery group ${groupKey}`,
     });
 
     res.json({ success: true });
@@ -5858,6 +6243,16 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
       }
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "UPDATE",
+      entityType: "delivered_order_group",
+      entityId: challanNumber,
+      entityName: `${challanNumber} - ${customer || ""}`.trim(),
+      summary: `Updated delivered order group ${challanNumber} for ${customer || "customer"}`,
+      newData: req.body,
+    });
+
     res.json({ success: true });
   } catch (err) {
     console.error("PUT /api/delivered-orders/group error:", err);
@@ -5965,6 +6360,16 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
       return createdChallans;
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "CREATE",
+      entityType: "pending_challan_group",
+      entityId: result[0]?.challan_no || orderNo || null,
+      entityName: result[0] ? `${result[0].challan_no} - ${result[0].customer}` : orderNo || null,
+      summary: `Generated pending challan ${result[0]?.challan_no || ""} for ${result[0]?.customer || orderNo || ""}`,
+      newData: result,
+    });
+
     res.json(result);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -6000,6 +6405,15 @@ app.put("/api/challans/group/:challanNumber/confirm", async (req, res) => {
           [sid],
         );
       }
+    });
+
+    await logAudit(req, {
+      module: "challans",
+      action: "CONFIRM",
+      entityType: "challan_group",
+      entityId: challanNumber,
+      entityName: challanNumber,
+      summary: `Confirmed challan group ${challanNumber}`,
     });
 
     res.json({ success: true });
@@ -6074,6 +6488,16 @@ app.put("/api/challans/group/:challanNumber/deliver", async (req, res) => {
       }
     });
 
+    await logAudit(req, {
+      module: "challans",
+      action: "DELIVER",
+      entityType: "challan_group",
+      entityId: challanNumber,
+      entityName: challanNumber,
+      summary: `Delivered challan group ${challanNumber} on ${effectiveDeliveryDate}`,
+      newData: { deliveryDate: effectiveDeliveryDate },
+    });
+
     res.json({ success: true, deliveryDate: effectiveDeliveryDate });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -6090,6 +6514,15 @@ app.put("/api/challans/group/:challanNumber/bill", async (req, res) => {
       finalBillNo,
       challanNumber,
     ]);
+    await logAudit(req, {
+      module: "challans",
+      action: "UPDATE",
+      entityType: "challan_bill",
+      entityId: challanNumber,
+      entityName: challanNumber,
+      summary: `Updated bill no for challan ${challanNumber} to ${finalBillNo || "(cleared)"}`,
+      newData: { billNo: finalBillNo },
+    });
     res.json({ success: true, billNo: finalBillNo });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6138,6 +6571,15 @@ app.delete("/api/challans/group/:challanNumber", async (req, res) => {
         [allSalesIds],
       );
     }
+    await logAudit(req, {
+      module: "challans",
+      action: "DELETE",
+      entityType: "challan_group",
+      entityId: challanNumber,
+      entityName: `${challanNumber} - ${existing.rows[0]?.customer || ""}`.trim(),
+      summary: `Deleted challan group ${challanNumber} (${existing.rows.length} item(s))`,
+      oldData: existing.rows,
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6147,6 +6589,7 @@ app.delete("/api/challans/group/:challanNumber", async (req, res) => {
 app.delete("/api/challans/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    let deletedChallan = null;
     await db.withTransaction(async (client) => {
       const challanRes = await client.query(
         "SELECT * FROM challans WHERE id = $1",
@@ -6155,6 +6598,7 @@ app.delete("/api/challans/:id", async (req, res) => {
 
       if (challanRes.rows.length > 0) {
         const challan = challanRes.rows[0];
+        deletedChallan = challan;
 
         if (challan.status === "Delivered" && !challan.is_cancelled) {
           const stockCategory = challan.stock_category || "Available";
@@ -6198,6 +6642,18 @@ app.delete("/api/challans/:id", async (req, res) => {
         await client.query("DELETE FROM challans WHERE id = $1", [id]);
       }
     });
+
+    if (deletedChallan) {
+      await logAudit(req, {
+        module: "challans",
+        action: "DELETE",
+        entityType: "challan",
+        entityId: id,
+        entityName: `${deletedChallan.challan_no || ""} - ${deletedChallan.customer || ""} (${deletedChallan.product || ""})`.trim(),
+        summary: `Deleted challan item ${deletedChallan.challan_no || ""}: ${deletedChallan.quantity} x ${deletedChallan.product}`,
+        oldData: deletedChallan,
+      });
+    }
 
     res.json({ success: true });
   } catch (err) {
@@ -6262,6 +6718,15 @@ app.post("/api/clients", async (req, res) => {
         price_category || "Regular",
       ],
     );
+    await logAudit(req, {
+      module: "clients",
+      action: "CREATE",
+      entityType: "client",
+      entityId: result.rows[0].id,
+      entityName: result.rows[0].name,
+      summary: `Created client ${result.rows[0].name}`,
+      newData: result.rows[0],
+    });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6366,6 +6831,15 @@ app.post("/api/clients/bulk", async (req, res) => {
       };
     });
 
+    await logAudit(req, {
+      module: "clients",
+      action: "CREATE",
+      entityType: "client_bulk",
+      entityName: `${responsePayload.count} client(s)`,
+      summary: `Bulk imported ${responsePayload.count} client(s) (${responsePayload.skippedCount} skipped)`,
+      newData: { count: responsePayload.count, skippedCount: responsePayload.skippedCount },
+    });
+
     res.json(responsePayload);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -6413,6 +6887,12 @@ app.put("/api/clients/:id", async (req, res) => {
       }
     }
 
+    const existingClientRes = await db.query(
+      "SELECT * FROM clients WHERE id = $1",
+      [id],
+    );
+    const oldClient = existingClientRes.rows[0] || null;
+
     let result;
     if (nameGujaratiTrimmed !== undefined) {
       result = await db.query(
@@ -6425,6 +6905,18 @@ app.put("/api/clients/:id", async (req, res) => {
         [nameTrimmed, phoneTrimmed, price_category, id],
       );
     }
+    if (result.rows[0]) {
+      await logAudit(req, {
+        module: "clients",
+        action: "UPDATE",
+        entityType: "client",
+        entityId: id,
+        entityName: result.rows[0].name,
+        summary: `Updated client ${result.rows[0].name}`,
+        oldData: oldClient,
+        newData: result.rows[0],
+      });
+    }
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6434,7 +6926,21 @@ app.put("/api/clients/:id", async (req, res) => {
 app.delete("/api/clients/:id", async (req, res) => {
   const { id } = req.params;
   try {
-    await db.query("DELETE FROM clients WHERE id = $1", [id]);
+    const deletedRes = await db.query(
+      "DELETE FROM clients WHERE id = $1 RETURNING *",
+      [id],
+    );
+    if (deletedRes.rows[0]) {
+      await logAudit(req, {
+        module: "clients",
+        action: "DELETE",
+        entityType: "client",
+        entityId: id,
+        entityName: deletedRes.rows[0].name,
+        summary: `Deleted client ${deletedRes.rows[0].name}`,
+        oldData: deletedRes.rows[0],
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6458,6 +6964,15 @@ app.post("/api/users", async (req, res) => {
       "INSERT INTO users (name, role, email, password) VALUES ($1, $2, $3, $4) RETURNING id, name, role, email",
       [name, role, email, password],
     );
+    await logAudit(req, {
+      module: "users",
+      action: "CREATE",
+      entityType: "user",
+      entityId: result.rows[0].id,
+      entityName: result.rows[0].name || result.rows[0].email,
+      summary: `Created user ${result.rows[0].name || result.rows[0].email} (${result.rows[0].role})`,
+      newData: result.rows[0],
+    });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6467,7 +6982,21 @@ app.post("/api/users", async (req, res) => {
 app.delete("/api/users/:id", async (req, res) => {
   const { id } = req.params;
   try {
-    await db.query("DELETE FROM users WHERE id = $1", [id]);
+    const deletedRes = await db.query(
+      "DELETE FROM users WHERE id = $1 RETURNING id, name, role, email",
+      [id],
+    );
+    if (deletedRes.rows[0]) {
+      await logAudit(req, {
+        module: "users",
+        action: "DELETE",
+        entityType: "user",
+        entityId: id,
+        entityName: deletedRes.rows[0].name || deletedRes.rows[0].email,
+        summary: `Deleted user ${deletedRes.rows[0].name || deletedRes.rows[0].email}`,
+        oldData: deletedRes.rows[0],
+      });
+    }
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6655,6 +7184,16 @@ app.post("/api/holds", async (req, res) => {
       return insertRes.rows[0];
     });
 
+    await logAudit(req, {
+      module: "holds",
+      action: "CREATE",
+      entityType: "hold",
+      entityId: result.id,
+      entityName: `${result.client_name || ""} - ${result.product_name || ""}`.trim(),
+      summary: `Created hold: ${result.quantity} x ${result.product_name} for ${result.client_name}`,
+      newData: result,
+    });
+
     res.json(result);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -6782,6 +7321,16 @@ app.put("/api/holds/group", async (req, res) => {
       return createdHolds;
     });
 
+    await logAudit(req, {
+      module: "holds",
+      action: "UPDATE",
+      entityType: "hold_group",
+      entityId: rawIds.join(","),
+      entityName: result[0]?.client_name || clientName || null,
+      summary: `Updated hold group for ${result[0]?.client_name || clientName || "client"} (${result.length} item(s))`,
+      newData: result,
+    });
+
     res.json({ success: true, holds: result });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -6792,11 +7341,13 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
   const { id } = req.params;
   const ids = id.split(",");
   try {
+    let cancelledHolds = [];
     await db.withTransaction(async (client) => {
       const holdRes = await client.query(
         "SELECT * FROM holds WHERE id = ANY($1)",
         [ids],
       );
+      cancelledHolds = holdRes.rows;
       if (holdRes.rows.length > 0) {
         for (const hold of holdRes.rows) {
           const qtyToRestore = Number(
@@ -6817,6 +7368,18 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
         await client.query("DELETE FROM holds WHERE id = ANY($1)", [ids]);
       }
     });
+
+    if (cancelledHolds.length > 0) {
+      await logAudit(req, {
+        module: "holds",
+        action: "CANCEL",
+        entityType: "hold",
+        entityId: id,
+        entityName: cancelledHolds[0]?.client_name || null,
+        summary: `Cancelled hold(s) for ${cancelledHolds[0]?.client_name || "client"} (${cancelledHolds.length} item(s))`,
+        oldData: cancelledHolds,
+      });
+    }
 
     res.json({ success: true });
   } catch (err) {
@@ -7050,6 +7613,16 @@ app.delete("/api/holds/:id", async (req, res) => {
         challanNo: challanNum,
         pChallanNo: pChallanNum,
       };
+    });
+
+    await logAudit(req, {
+      module: "holds",
+      action: "RELEASE",
+      entityType: "hold",
+      entityId: id,
+      entityName: result.orderNo || id,
+      summary: `Released hold(s) into order ${result.orderNo || ""} (Challan: ${result.challanNo || "N/A"})`,
+      newData: result,
     });
 
     res.json(result);
