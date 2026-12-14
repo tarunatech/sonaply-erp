@@ -602,7 +602,7 @@ export default function StockList() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
-  const [selectedStatus, setSelectedStatus] = useState<string>("all");
+  const [selectedStatus, setSelectedStatus] = useState<string>("active");
   const [columnFilters, setColumnFilters] = useState<StockColumnFilters>(initialFilters);
   const [page, setPage] = useState<number>(1);
   const limit = 50;
