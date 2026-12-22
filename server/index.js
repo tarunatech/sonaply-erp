@@ -4,7 +4,7 @@ const compression = require("compression");
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 const db = require("./db");
-const { ensureAuditLogsTable, logAudit } = require("./auditLogger");
+const { ensureAuditLogsTable, resolveActor, logAudit } = require("./auditLogger");
 
 const app = express();
 app.set("trust proxy", 1);
@@ -1197,7 +1197,6 @@ app.post("/api/batches", async (req, res) => {
     description,
     status,
   } = req.body;
-  const productId = product_id === "" ? null : product_id;
   const displayQty =
     display_qty !== undefined
       ? display_qty
@@ -1208,111 +1207,279 @@ app.post("/api/batches", async (req, res) => {
     stock_maintain !== undefined ? Number(stock_maintain) || 0 : 0;
   const batchStatus =
     status && String(status).trim() ? String(status).trim() : "Active";
+  const normalizedBatchNumber =
+    batch_number && String(batch_number).trim()
+      ? String(batch_number).trim()
+      : "0";
   try {
-    const result = await db.query(
-      `INSERT INTO batches 
-      (product_id, product_code, product_name, category, batch_number, supplier, quantity, rate, date, available_qty, damage_qty, display_qty, stock_maintain, description, status) 
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
-      [
-        productId,
-        product_code,
-        product_name,
-        category,
-        batch_number,
-        supplier,
-        quantity,
-        rate,
-        date,
-        available_qty,
-        damage_qty,
-        displayQty,
-        stockMaintain,
-        description,
-        batchStatus,
-      ],
-    );
+    const createdBatch = await db.withTransaction(async (client) => {
+      let resolvedProductId =
+        product_id && isValidUuid(product_id) ? product_id : null;
+      if (!resolvedProductId && product_name && product_name.trim()) {
+        resolvedProductId = await resolveProductId(
+          product_name.trim(),
+          category || "",
+          batchStatus,
+          client,
+          true,
+        );
+      }
 
-    // Auto-create product entry in products table if not present
-    if (product_name && product_name.trim()) {
-      await db.query(
-        "INSERT INTO products (name, category, status) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM products WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)))",
-        [product_name.trim(), category || "", batchStatus],
+      const result = await client.query(
+        `INSERT INTO batches 
+        (product_id, product_code, product_name, category, batch_number, supplier, quantity, rate, date, available_qty, damage_qty, display_qty, stock_maintain, description, status) 
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
+        [
+          resolvedProductId,
+          product_code,
+          product_name,
+          category,
+          normalizedBatchNumber,
+          supplier,
+          quantity,
+          rate,
+          date,
+          available_qty,
+          damage_qty,
+          displayQty,
+          stockMaintain,
+          description,
+          batchStatus,
+        ],
       );
-    }
+      return result.rows[0];
+    });
 
     await logAudit(req, {
       module: "stock",
       action: "CREATE",
       entityType: "batch",
-      entityId: result.rows[0].id,
-      entityName: `${result.rows[0].product_name || ""} (Batch: ${result.rows[0].batch_number || "0"})`.trim(),
-      summary: `Created stock batch for ${result.rows[0].product_name} (Batch: ${result.rows[0].batch_number || "0"}, Qty: ${result.rows[0].available_qty})`,
-      newData: result.rows[0],
+      entityId: createdBatch.id,
+      entityName: `${createdBatch.product_name || ""} (Batch: ${createdBatch.batch_number || "0"})`.trim(),
+      summary: `Created stock batch for ${createdBatch.product_name} (Batch: ${createdBatch.batch_number || "0"}, Qty: ${createdBatch.available_qty})`,
+      newData: createdBatch,
     });
 
-    res.json(result.rows[0]);
+    res.json(createdBatch);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
 app.put("/api/batches/:id", async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(404).json({ error: "Batch not found" });
+  }
   const fields = { ...req.body };
   if (fields.nil_qty !== undefined) {
     fields.display_qty = fields.nil_qty;
     delete fields.nil_qty;
   }
-  if (!fields.date) {
-    fields.date = new Date().toISOString().slice(0, 10);
-  }
-  const setClause = Object.keys(fields)
-    .map((key, i) => `${key} = $${i + 1}`)
-    .join(", ");
-  const values = Object.values(fields);
-  try {
-    const existingRes = await db.query("SELECT * FROM batches WHERE id = $1", [
-      id,
-    ]);
-    const oldBatch = existingRes.rows[0] || null;
-    const result = await db.query(
-      `UPDATE batches SET ${setClause} WHERE id = $${values.length + 1} RETURNING *`,
-      [...values, id],
-    );
-    if (fields.status) {
-      if (result.rows[0]?.product_id) {
-        await db.query("UPDATE products SET status = $1 WHERE id = $2", [
-          fields.status,
-          result.rows[0].product_id,
-        ]);
-      }
-      if (result.rows[0]?.product_name) {
-        await db.query(
-          "UPDATE products SET status = $1 WHERE LOWER(TRIM(name)) = LOWER(TRIM($2))",
-          [fields.status, result.rows[0].product_name],
-        );
-        await db.query(
-          "UPDATE batches SET status = $1, date = $2 WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($3))",
-          [fields.status, fields.date, result.rows[0].product_name],
-        );
-      }
+  // Never allow changing the permanent batch UUID or overwriting creation date implicitly
+  delete fields.id;
+
+  const ALLOWED_BATCH_FIELDS = new Set([
+    "product_id",
+    "product_code",
+    "product_name",
+    "category",
+    "batch_number",
+    "supplier",
+    "quantity",
+    "rate",
+    "date",
+    "available_qty",
+    "damage_qty",
+    "display_qty",
+    "hold_qty",
+    "stock_maintain",
+    "is_nil",
+    "is_cancelled",
+    "is_dead_stock",
+    "description",
+    "status",
+  ]);
+  for (const key of Object.keys(fields)) {
+    if (!ALLOWED_BATCH_FIELDS.has(key)) {
+      delete fields[key];
     }
-    const updatedBatch = result.rows[0];
-    if (updatedBatch) {
+  }
+
+  try {
+    const actor = resolveActor(req);
+    const txOutcome = await db.withTransaction(async (client) => {
+      const existingRes = await client.query(
+        "SELECT * FROM batches WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      if (existingRes.rows.length === 0) {
+        return { notFound: true };
+      }
+      const oldBatch = existingRes.rows[0];
+
+      // Preserve original creation date unless explicitly changed to a valid non-empty date
+      if (fields.date === undefined || fields.date === null || fields.date === "") {
+        delete fields.date;
+      }
+
+      const oldBatchNumber =
+        oldBatch.batch_number && String(oldBatch.batch_number).trim()
+          ? String(oldBatch.batch_number).trim()
+          : "0";
+      let isRenamed = false;
+      let newBatchNumber = oldBatchNumber;
+
+      if (fields.batch_number !== undefined) {
+        newBatchNumber =
+          fields.batch_number && String(fields.batch_number).trim()
+            ? String(fields.batch_number).trim()
+            : "0";
+        fields.batch_number = newBatchNumber;
+        isRenamed = newBatchNumber.toLowerCase() !== oldBatchNumber.toLowerCase();
+
+        if (isRenamed) {
+          const targetProductId =
+            fields.product_id || oldBatch.product_id || null;
+          const targetProductName =
+            fields.product_name || oldBatch.product_name || "";
+
+          const conflictRes = await client.query(
+            `SELECT id, batch_number
+             FROM batches
+             WHERE id != $1
+               AND (
+                 ($2::uuid IS NOT NULL AND product_id = $2::uuid)
+                 OR ($2::uuid IS NULL AND LOWER(TRIM(product_name)) = LOWER(TRIM($3)))
+               )
+               AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($4))`,
+            [id, targetProductId, targetProductName, newBatchNumber],
+          );
+          if (conflictRes.rows.length > 0) {
+            const err = new Error(
+              `Batch "${newBatchNumber}" already exists for product "${targetProductName}". Merging batches during rename is not allowed.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+
+      // If this is a simple batch-number rename (quantities match oldBatch or weren't changed),
+      // do not overwrite stock quantities or date.
+      const qtyKeys = ["quantity", "available_qty", "damage_qty", "display_qty", "hold_qty"];
+      const stockChanged = qtyKeys.some(
+        (k) => fields[k] !== undefined && Number(fields[k]) !== Number(oldBatch[k] || 0),
+      );
+      if (isRenamed && !stockChanged) {
+        for (const k of qtyKeys) {
+          delete fields[k];
+        }
+      }
+
+      if (Object.keys(fields).length === 0) {
+        return { oldBatch, updatedBatch: oldBatch, isRenamed: false, stockChanged: false };
+      }
+
+      const setClause = Object.keys(fields)
+        .map((key, i) => `"${key}" = $${i + 1}`)
+        .join(", ");
+      const values = Object.values(fields);
+      const result = await client.query(
+        `UPDATE batches SET ${setClause} WHERE id = $${values.length + 1} RETURNING *`,
+        [...values, id],
+      );
+      const updatedBatch = result.rows[0];
+
+      if (isRenamed) {
+        const notifyProductId =
+          updatedBatch.product_id ||
+          (await resolveProductId(
+            updatedBatch.product_name,
+            updatedBatch.category || "",
+            updatedBatch.status || "Active",
+            client,
+            false,
+          ));
+        await client.query(
+          `INSERT INTO batch_rename_history (batch_id, product_id, old_batch_number, new_batch_number, changed_by, is_consumed)
+           VALUES ($1, $2, $3, $4, $5, FALSE)`,
+          [
+            id,
+            notifyProductId,
+            oldBatchNumber,
+            newBatchNumber,
+            actor.username || actor.userId || "system",
+          ],
+        );
+      }
+
+      if (fields.status) {
+        if (updatedBatch?.product_id) {
+          await client.query("UPDATE products SET status = $1 WHERE id = $2", [
+            fields.status,
+            updatedBatch.product_id,
+          ]);
+        }
+        if (updatedBatch?.product_name) {
+          await client.query(
+            "UPDATE products SET status = $1 WHERE LOWER(TRIM(name)) = LOWER(TRIM($2))",
+            [fields.status, updatedBatch.product_name],
+          );
+          await client.query(
+            "UPDATE batches SET status = $1 WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($2))",
+            [fields.status, updatedBatch.product_name],
+          );
+        }
+      }
+
+      return {
+        oldBatch,
+        updatedBatch,
+        isRenamed,
+        oldBatchNumber,
+        newBatchNumber,
+        stockChanged,
+      };
+    });
+
+    if (txOutcome.notFound) {
+      return res.status(404).json({ error: "Batch not found" });
+    }
+
+    const { oldBatch, updatedBatch, isRenamed, oldBatchNumber, newBatchNumber, stockChanged } = txOutcome;
+
+    if (isRenamed) {
+      await logAudit(req, {
+        module: "stock",
+        action: "RENAME",
+        entityType: "batch",
+        entityId: updatedBatch.id,
+        entityName: `${updatedBatch.product_name || ""} (Batch: ${newBatchNumber})`.trim(),
+        summary: `Renamed batch for ${updatedBatch.product_name} from "${oldBatchNumber}" to "${newBatchNumber}" (Batch UUID: ${updatedBatch.id})`,
+        oldData: { id: oldBatch.id, batch_number: oldBatchNumber },
+        newData: { id: updatedBatch.id, batch_number: newBatchNumber },
+      });
+    }
+
+    if (!isRenamed || stockChanged) {
       await logAudit(req, {
         module: "stock",
         action: "UPDATE",
         entityType: "batch",
         entityId: updatedBatch.id,
         entityName: `${updatedBatch.product_name || ""} (Batch: ${updatedBatch.batch_number || "0"})`.trim(),
-        summary: `Updated stock batch ${updatedBatch.product_name} (Batch: ${updatedBatch.batch_number || "0"})`,
+        summary: stockChanged
+          ? `Manual stock correction on ${updatedBatch.product_name} (Batch: ${updatedBatch.batch_number || "0"}, Avail: ${oldBatch.available_qty} -> ${updatedBatch.available_qty})`
+          : `Updated stock batch ${updatedBatch.product_name} (Batch: ${updatedBatch.batch_number || "0"})`,
         oldData: oldBatch,
         newData: updatedBatch,
       });
     }
+
     res.json(updatedBatch);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -1358,6 +1525,70 @@ function isValidUuid(id) {
   );
 }
 
+async function resolveProductId(
+  productName,
+  category = "",
+  status = "Active",
+  client = null,
+  createIfMissing = false,
+) {
+  const q = client || db;
+  const cleanName = (productName || "").trim();
+  if (!cleanName) return null;
+  const existing = await q.query(
+    "SELECT id FROM products WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))",
+    [cleanName],
+  );
+  if (existing.rows.length === 1) return existing.rows[0].id;
+  if (existing.rows.length > 1) return null;
+  if (!createIfMissing) return null;
+  const created = await q.query(
+    "INSERT INTO products (name, category, status) VALUES ($1, $2, $3) RETURNING id",
+    [cleanName, category || "Standard", status || "Active"],
+  );
+  return created.rows[0]?.id || null;
+}
+
+async function resolveBatchIdentity(productName, batchNo, client = null) {
+  const q = client || db;
+  const cleanProduct = (productName || "").trim();
+  if (!cleanProduct) return { productId: null, batchId: null, batchNumber: null };
+  const productId = await resolveProductId(cleanProduct, "", "Active", q, false);
+  const normBatch =
+    batchNo !== undefined && batchNo !== null && String(batchNo).trim() !== ""
+      ? String(batchNo).trim()
+      : "0";
+
+  let res;
+  if (productId) {
+    res = await q.query(
+      `SELECT id, product_id, batch_number
+       FROM batches
+       WHERE (product_id = $1 OR LOWER(TRIM(product_name)) = LOWER(TRIM($2)))
+         AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($3))`,
+      [productId, cleanProduct, normBatch],
+    );
+  } else {
+    res = await q.query(
+      `SELECT id, product_id, batch_number
+       FROM batches
+       WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))
+         AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2))`,
+      [cleanProduct, normBatch],
+    );
+  }
+
+  // Strictly assign batch_id only when exactly one batch matches
+  if (res.rows.length === 1) {
+    return {
+      productId: res.rows[0].product_id || productId,
+      batchId: res.rows[0].id,
+      batchNumber: res.rows[0].batch_number,
+    };
+  }
+  return { productId, batchId: null, batchNumber: null };
+}
+
 app.post("/api/purchases", async (req, res) => {
   const {
     supplier_name,
@@ -1381,10 +1612,64 @@ app.post("/api/purchases", async (req, res) => {
       : Number(finalRate) * Number(quantity || 0);
   try {
     const createdPurchase = await db.withTransaction(async (client) => {
+      const resolvedProductId = await resolveProductId(
+        product_name,
+        category || "",
+        "Active",
+        client,
+        true,
+      );
+
+      // Find matching batch by product_id / product_name + normalized batch_number
+      const existingBatchRes = await client.query(
+        `SELECT id FROM batches
+         WHERE (
+           ($3::uuid IS NOT NULL AND product_id = $3::uuid)
+           OR LOWER(TRIM(product_name)) = LOWER(TRIM($1))
+         )
+         AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2))
+         ORDER BY date DESC, id DESC`,
+        [product_name, finalBatchNumber, resolvedProductId],
+      );
+
+      let resolvedBatchId = null;
+      if (existingBatchRes.rows.length === 1) {
+        resolvedBatchId = existingBatchRes.rows[0].id;
+        await client.query(
+          "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
+          [quantity, resolvedBatchId],
+        );
+      } else if (existingBatchRes.rows.length > 1) {
+        // Multiple lots share the same batch number: update latest lot for stock, leave batch_id null if ambiguous
+        await client.query(
+          "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
+          [quantity, existingBatchRes.rows[0].id],
+        );
+      } else {
+        // Create new batch if it doesn't exist
+        const newBatchInsert = await client.query(
+          `INSERT INTO batches 
+          (product_id, product_name, category, batch_number, supplier, quantity, available_qty, date) 
+          VALUES ($1, $2, $3, $4, $5, $6, $6, $7) RETURNING id`,
+          [
+            resolvedProductId,
+            product_name,
+            category,
+            finalBatchNumber,
+            supplier_name,
+            quantity,
+            date,
+          ],
+        );
+        resolvedBatchId = newBatchInsert.rows[0]?.id || null;
+      }
+
       const result = await client.query(
-        `INSERT INTO purchases (supplier_name, supplier_phone, product_name, category, quantity, rate, total_amount, batch_number, date)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+        `INSERT INTO purchases (product_id, batch_id, supplier_name, supplier_phone, product_name, category, quantity, rate, total_amount, batch_number, date)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
         [
+          resolvedProductId,
+          resolvedBatchId,
           supplier_name,
           supplier_phone,
           product_name,
@@ -1396,34 +1681,6 @@ app.post("/api/purchases", async (req, res) => {
           date,
         ],
       );
-
-      // Upsert stock in batches: select specific matching batch by ID to prevent quantity multiplication across duplicate lots
-      const existingBatchRes = await client.query(
-        "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
-        [product_name, finalBatchNumber],
-      );
-
-      if (existingBatchRes.rows.length > 0) {
-        await client.query(
-          "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
-          [quantity, existingBatchRes.rows[0].id],
-        );
-      } else {
-        // Create new batch if it doesn't exist
-        await client.query(
-          `INSERT INTO batches 
-          (product_name, category, batch_number, supplier, quantity, available_qty, date) 
-          VALUES ($1, $2, $3, $4, $5, $5, $6)`,
-          [
-            product_name,
-            category,
-            finalBatchNumber,
-            supplier_name,
-            quantity,
-            date,
-          ],
-        );
-      }
 
       // Resolve any negative stock across batches of this product
       await resolveNegativeStock(product_name, client);
@@ -1492,6 +1749,9 @@ app.put("/api/purchases/:id", async (req, res) => {
       const supplierChanged = newSupplier !== oldPurchase.supplier_name;
       const dateChanged = newDate !== oldPurchase.date;
 
+      let updatedProductId = oldPurchase.product_id || null;
+      let updatedBatchId = oldPurchase.batch_id || null;
+
       if (
         productChanged ||
         batchChanged ||
@@ -1500,8 +1760,13 @@ app.put("/api/purchases/:id", async (req, res) => {
         supplierChanged ||
         dateChanged
       ) {
-        // 1. Revert old stock addition on single matching batch by ID
-        if (oldPurchase.product_name) {
+        // 1. Revert old stock addition preferring permanent batch_id when available
+        if (oldPurchase.batch_id) {
+          await client.query(
+            "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
+            [oldPurchase.quantity, oldPurchase.batch_id],
+          );
+        } else if (oldPurchase.product_name) {
           const oldBatchNo =
             oldPurchase.batch_number && String(oldPurchase.batch_number).trim()
               ? String(oldPurchase.batch_number).trim()
@@ -1518,35 +1783,68 @@ app.put("/api/purchases/:id", async (req, res) => {
           }
         }
 
-        // 2. Apply new stock addition on single matching batch by ID
+        // 2. Apply new stock addition and resolve permanent IDs
         if (newProduct) {
+          updatedProductId = await resolveProductId(
+            newProduct,
+            newCategory || "",
+            "Active",
+            client,
+            true,
+          );
           const finalNewBatch =
             newBatch && String(newBatch).trim() ? String(newBatch).trim() : "0";
           const newBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
-            [newProduct, finalNewBatch],
+            `SELECT id FROM batches
+             WHERE (
+               ($3::uuid IS NOT NULL AND product_id = $3::uuid)
+               OR LOWER(TRIM(product_name)) = LOWER(TRIM($1))
+             )
+             AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2))
+             ORDER BY date DESC, id DESC`,
+            [newProduct, finalNewBatch, updatedProductId],
           );
 
-          if (newBatchRes.rows.length > 0) {
+          if (newBatchRes.rows.length === 1) {
+            updatedBatchId = newBatchRes.rows[0].id;
+            await client.query(
+              "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
+              [newQty, updatedBatchId],
+            );
+          } else if (newBatchRes.rows.length > 1) {
+            updatedBatchId = null;
             await client.query(
               "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
               [newQty, newBatchRes.rows[0].id],
             );
           } else {
-            await client.query(
+            const insBatch = await client.query(
               `INSERT INTO batches 
-              (product_name, category, batch_number, supplier, quantity, available_qty, date) 
-              VALUES ($1, $2, $3, $4, $5, $5, $6)`,
-              [newProduct, newCategory, finalNewBatch, newSupplier, newQty, newDate],
+              (product_id, product_name, category, batch_number, supplier, quantity, available_qty, date) 
+              VALUES ($1, $2, $3, $4, $5, $6, $6, $7) RETURNING id`,
+              [
+                updatedProductId,
+                newProduct,
+                newCategory,
+                finalNewBatch,
+                newSupplier,
+                newQty,
+                newDate,
+              ],
             );
+            updatedBatchId = insBatch.rows[0]?.id || null;
           }
         }
       }
 
-      const setClause = Object.keys(fields)
-        .map((key, i) => `${key} = $${i + 1}`)
+      const updateFields = { ...fields };
+      if (updatedProductId !== undefined) updateFields.product_id = updatedProductId;
+      if (updatedBatchId !== undefined) updateFields.batch_id = updatedBatchId;
+
+      const setClause = Object.keys(updateFields)
+        .map((key, i) => `"${key}" = $${i + 1}`)
         .join(", ");
-      const values = Object.values(fields);
+      const values = Object.values(updateFields);
       const result = await client.query(
         `UPDATE purchases SET ${setClause} WHERE id = $${values.length + 1} RETURNING *`,
         [...values, id],
@@ -2542,12 +2840,19 @@ app.post("/api/sales/bulk", async (req, res) => {
           finalStockCategory,
           client,
         );
+        const batchIdentity = await resolveBatchIdentity(
+          finalProduct,
+          actualBatchNo || finalBatchNo,
+          client,
+        );
 
         const saleInsertResult = await client.query(
           `INSERT INTO sales 
-          (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Standard', $13, $14, $15, $16, $17, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+          (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Standard', $15, $16, $17, $18, $19, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
           [
+            batchIdentity.productId,
+            batchIdentity.batchId,
             orderNum,
             finalCustomer,
             finalClientPhone,
@@ -2571,12 +2876,20 @@ app.post("/api/sales/bulk", async (req, res) => {
         const createdSale = saleInsertResult.rows[0];
         salesList.push(createdSale);
 
+        await consumeBatchUpdateNotifications(
+          batchIdentity.productId,
+          createdSale.id,
+          client,
+        );
+
         if (fulfillableQty > 0 && challanNum) {
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
+            (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE)`,
             [
+              batchIdentity.productId,
+              batchIdentity.batchId,
               challanNum,
               createdSale.id,
               finalCustomer,
@@ -2593,9 +2906,11 @@ app.post("/api/sales/bulk", async (req, res) => {
         if (pendingRemaining > 0 && pChallanNum) {
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
+            (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE)`,
             [
+              batchIdentity.productId,
+              batchIdentity.batchId,
               pChallanNum,
               createdSale.id,
               finalCustomer,
@@ -2722,13 +3037,20 @@ app.post("/api/sales", async (req, res) => {
         finalStockCategory,
         client,
       );
+      const batchIdentity = await resolveBatchIdentity(
+        finalProduct,
+        actualBatchNo || finalBatchNo,
+        client,
+      );
 
       // 3. Insert Sales record
       const result = await client.query(
         `INSERT INTO sales 
-        (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+        (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
         [
+          batchIdentity.productId,
+          batchIdentity.batchId,
           orderNum,
           finalCustomer,
           finalClientPhone,
@@ -2752,6 +3074,12 @@ app.post("/api/sales", async (req, res) => {
 
       const saleRow = result.rows[0];
 
+      await consumeBatchUpdateNotifications(
+        batchIdentity.productId,
+        saleRow.id,
+        client,
+      );
+
       // 4. Create challan(s) based on stock availability
       //    - fulfillableQty > 0 → CH-xxxx (visible in ChallanPage, ready to confirm+deliver)
       //    - pendingRemaining > 0 → P-xxxx  (visible in PendingDeliveries, needs stock before delivery)
@@ -2760,9 +3088,11 @@ app.post("/api/sales", async (req, res) => {
         challanNum = await getNextChallanNumber("CH-", client);
         await client.query(
           `INSERT INTO challans 
-          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, 'Confirmed', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
+          (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Confirmed', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE)`,
           [
+            batchIdentity.productId,
+            batchIdentity.batchId,
             challanNum,
             saleRow.id,
             finalCustomer,
@@ -2782,9 +3112,11 @@ app.post("/api/sales", async (req, res) => {
           : await getNextChallanNumber("P-", client);
         await client.query(
           `INSERT INTO challans 
-          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
+          (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE)`,
           [
+            batchIdentity.productId,
+            batchIdentity.batchId,
             pChallanNum,
             saleRow.id,
             finalCustomer,
@@ -3655,12 +3987,24 @@ app.post("/api/sales-returns", async (req, res) => {
   const cleanBNo = (batch_no || "0").trim();
   try {
     const createdReturn = await db.withTransaction(async (client) => {
+      if (qty > 0) {
+        await restoreStock(product_name, cleanBNo, qty, "Available", client);
+      }
+
+      const batchIdentity = await resolveBatchIdentity(
+        product_name,
+        cleanBNo,
+        client,
+      );
+
       const result = await client.query(
         `INSERT INTO sales_returns
-         (client_name, client_phone, price_category, receive_date, product_name, quantity, batch_no, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         (product_id, batch_id, client_name, client_phone, price_category, receive_date, product_name, quantity, batch_no, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *`,
         [
+          batchIdentity.productId,
+          batchIdentity.batchId,
           client_name,
           client_phone,
           price_category,
@@ -3671,10 +4015,6 @@ app.post("/api/sales-returns", async (req, res) => {
           notes || null,
         ],
       );
-
-      if (qty > 0) {
-        await restoreStock(product_name, cleanBNo, qty, "Available", client);
-      }
 
       // Reconcile stock for this product so available_qty incorporates the sales return
       await reconcileAllProductStocks(product_name, client);
@@ -3753,14 +4093,22 @@ app.put("/api/sales-returns/:id", async (req, res) => {
         );
       }
 
+      const batchIdentity = await resolveBatchIdentity(
+        finalProduct,
+        cleanFinalBNo,
+        client,
+      );
+
       // 4. Update the sales_returns table
       const result = await client.query(
         `UPDATE sales_returns
-         SET client_name = $1, client_phone = $2, price_category = $3, receive_date = $4,
-             product_name = $5, quantity = $6, batch_no = $7, notes = $8
-         WHERE id = $9
+         SET product_id = $1, batch_id = $2, client_name = $3, client_phone = $4, price_category = $5, receive_date = $6,
+             product_name = $7, quantity = $8, batch_no = $9, notes = $10
+         WHERE id = $11
          RETURNING *`,
         [
+          batchIdentity.productId,
+          batchIdentity.batchId,
           client_name || oldReturn.client_name,
           client_phone !== undefined ? client_phone : oldReturn.client_phone,
           price_category || oldReturn.price_category,
@@ -3949,17 +4297,25 @@ app.post("/api/challans", async (req, res) => {
         challanNo = await getNextChallanNumber("CH-", client);
       }
 
+      const effectiveBatchNo = batch_no || sale.batch_no || "0";
+      const batchIdentity =
+        !batch_no && sale.batch_id
+          ? { productId: sale.product_id || null, batchId: sale.batch_id }
+          : await resolveBatchIdentity(sale.product, effectiveBatchNo, client);
+
       const result = await client.query(
         `INSERT INTO challans 
-        (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE) RETURNING *`,
+        (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_DATE, $11, $12, FALSE, FALSE, FALSE) RETURNING *`,
         [
+          batchIdentity.productId || sale.product_id || null,
+          batchIdentity.batchId || sale.batch_id || null,
           challanNo,
           sales_id,
           sale.customer,
           sale.client_phone,
           sale.product,
-          batch_no || sale.batch_no || "0",
+          effectiveBatchNo,
           quantity,
           status,
           notes,
@@ -6336,11 +6692,16 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
         );
 
         if (unhandledQty > 0) {
+          const fallbackIdentity = !sale.batch_id
+            ? await resolveBatchIdentity(sale.product, sale.batch_no || "0", client)
+            : { productId: sale.product_id || null, batchId: sale.batch_id };
           const insRes = await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled, is_order) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE, $10) RETURNING *`,
+            (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled, is_order) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE, $12) RETURNING *`,
             [
+              sale.product_id || fallbackIdentity.productId || null,
+              sale.batch_id || fallbackIdentity.batchId || null,
               pGroupNum,
               sale.id,
               sale.customer,
@@ -7165,11 +7526,18 @@ app.post("/api/holds", async (req, res) => {
         qtyVal,
         client,
       );
+      const batchIdentity = await resolveBatchIdentity(
+        product_name,
+        alloc.batchNo || rawBatchNo,
+        client,
+      );
 
       const insertRes = await client.query(
-        `INSERT INTO holds (client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status) 
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Active') RETURNING *`,
+        `INSERT INTO holds (product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status) 
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Active') RETURNING *`,
         [
+          batchIdentity.productId,
+          batchIdentity.batchId,
           client_name,
           client_phone,
           product_name,
@@ -7300,11 +7668,18 @@ app.put("/api/holds/group", async (req, res) => {
           qtyToHold,
           client,
         );
+        const batchIdentity = await resolveBatchIdentity(
+          item.productName,
+          alloc.batchNo || item.batchNo,
+          client,
+        );
 
         const insertRes = await client.query(
-          `INSERT INTO holds (client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Active') RETURNING *`,
+          `INSERT INTO holds (product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Active') RETURNING *`,
           [
+            batchIdentity.productId,
+            batchIdentity.batchId,
             effectiveClientName,
             effectiveClientPhone,
             item.productName,
@@ -7545,12 +7920,19 @@ app.delete("/api/holds/:id", async (req, res) => {
           }
         }
 
+        const holdIdentity =
+          hold.batch_id
+            ? { productId: hold.product_id || null, batchId: hold.batch_id }
+            : await resolveBatchIdentity(hold.product_name, hold.batch_no, client);
+
         // Insert into sales table sharing the same order number
         const saleInsertRes = await client.query(
           `INSERT INTO sales 
-          (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, 0, $9, 'Standard', $10, 'Release from stock', $11, 'Available', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+          (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, 0, $11, 'Standard', $12, 'Release from stock', $13, 'Available', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
           [
+            holdIdentity.productId,
+            holdIdentity.batchId,
             orderNum,
             hold.client_name,
             hold.client_phone,
@@ -7571,9 +7953,11 @@ app.delete("/api/holds/:id", async (req, res) => {
         if (fulfillableQty > 0 && challanNum) {
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Confirmed', CURRENT_DATE, 'Release from stock', 'Available', FALSE, FALSE, FALSE)`,
+            (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Confirmed', CURRENT_DATE, 'Release from stock', 'Available', FALSE, FALSE, FALSE)`,
             [
+              holdIdentity.productId,
+              holdIdentity.batchId,
               challanNum,
               createdSale.id,
               hold.client_name,
@@ -7589,9 +7973,11 @@ app.delete("/api/holds/:id", async (req, res) => {
         if (pendingQty > 0 && pChallanNum) {
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, 'Release from stock', 'Available', FALSE, FALSE, FALSE)`,
+            (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, 'Release from stock', 'Available', FALSE, FALSE, FALSE)`,
             [
+              holdIdentity.productId,
+              holdIdentity.batchId,
               pChallanNum,
               createdSale.id,
               hold.client_name,
@@ -7628,6 +8014,89 @@ app.delete("/api/holds/:id", async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+async function consumeBatchUpdateNotifications(productId, saleId, client) {
+  if (!productId || !client) return;
+  await client.query(
+    `UPDATE batch_rename_history
+     SET is_consumed = TRUE,
+         consumed_at = CURRENT_TIMESTAMP,
+         consumed_sale_id = $1
+     WHERE product_id = $2
+       AND is_consumed = FALSE`,
+    [saleId || null, productId],
+  );
+}
+
+app.get("/api/sales/recent-batch-updates", async (req, res) => {
+  try {
+    const result = await db.query(`
+      SELECT DISTINCT p.id AS product_id, p.name AS product_name
+      FROM batch_rename_history brh
+      JOIN products p ON p.id = brh.product_id
+      WHERE brh.is_consumed = FALSE
+    `);
+    res.json({
+      productIds: result.rows.map((r) => r.product_id),
+      productNames: result.rows.map((r) => r.product_name),
+    });
+  } catch (err) {
+    console.error("Error in GET /api/sales/recent-batch-updates:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const {
+  getDailyExportLedger,
+  getLedgerTransactions,
+} = require("./ledgerService");
+
+// --- Daily Export Historical Stock Ledger ---
+app.get("/api/daily-export/ledger", async (req, res) => {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : today;
+    const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : today;
+    const viewMode = req.query.viewMode === "product" ? "product" : "product_batch";
+    const category = req.query.category ? String(req.query.category) : null;
+    const search = req.query.search ? String(req.query.search) : null;
+
+    const data = await getDailyExportLedger({
+      startDate,
+      endDate,
+      viewMode,
+      category,
+      search,
+    });
+    res.json(data);
+  } catch (err) {
+    console.error("Error in GET /api/daily-export/ledger:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/daily-export/ledger/transactions", async (req, res) => {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : today;
+    const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : today;
+    const batchId = req.query.batchId && isValidUuid(String(req.query.batchId)) ? String(req.query.batchId) : null;
+    const productId = req.query.productId && isValidUuid(String(req.query.productId)) ? String(req.query.productId) : null;
+    const productName = req.query.productName ? String(req.query.productName) : null;
+
+    const transactions = await getLedgerTransactions({
+      batchId,
+      productId,
+      productName,
+      startDate,
+      endDate,
+    });
+    res.json(transactions);
+  } catch (err) {
+    console.error("Error in GET /api/daily-export/ledger/transactions:", err);
+    res.status(500).json({ error: err.message });
   }
 });
 

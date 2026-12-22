@@ -10,6 +10,8 @@ import {
   deleteBatch,
   getSalesReturns,
   getChallans,
+  getDailyExportLedger,
+  getDailyExportLedgerTransactions,
   StockBatch,
   Sale,
   Purchase,
@@ -84,12 +86,16 @@ interface LedgerTransaction {
 }
 
 export interface LedgerItem {
+  productId?: string | null;
+  batchId?: string | null;
   productName: string;
   batchNo?: string;
   category: string;
   isDeadStock: boolean;
   isNil: boolean;
   isCancelled: boolean;
+  isUnresolved?: boolean;
+  historicalCategoriesAvailable?: boolean;
   currentAvailable: number;
   openingStock: number;
   closingStockAtEnd: number;
@@ -899,12 +905,34 @@ export default function DailyExport() {
 
   // View mode for Date Range Stock Ledger: "product" (default) or "product_batch"
   const [ledgerViewMode, setLedgerViewMode] = useState<"product" | "product_batch">("product");
+  const [ledgerData, setLedgerData] = useState<LedgerItem[]>([]);
+  const [modalTransactions, setModalTransactions] = useState<LedgerTransaction[]>([]);
+  const [isLoadingModalTx, setIsLoadingModalTx] = useState(false);
 
   // Modal State for viewing specific product's or product+batch's transactions
   const [activeLedgerItem, setActiveLedgerItem] = useState<{
+    productId?: string | null;
+    batchId?: string | null;
     productName: string;
     batchNo?: string;
   } | null>(null);
+
+  const loadBackendLedger = async (
+    start = appliedFromDate,
+    end = appliedToDate,
+    mode = ledgerViewMode,
+  ) => {
+    try {
+      const res = await getDailyExportLedger({
+        startDate: start,
+        endDate: end,
+        viewMode: mode,
+      });
+      setLedgerData(res.items || []);
+    } catch (e) {
+      console.error("Failed to load historical stock ledger", e);
+    }
+  };
 
   const loadLedgerData = async () => {
     setIsLoading(true);
@@ -930,10 +958,46 @@ export default function DailyExport() {
 
   useEffect(() => {
     loadLedgerData();
-    const handleStockUpdate = () => loadLedgerData();
+    const handleStockUpdate = () => {
+      loadLedgerData();
+      loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode);
+    };
     window.addEventListener("erp-stock-updated", handleStockUpdate);
     return () => window.removeEventListener("erp-stock-updated", handleStockUpdate);
   }, []);
+
+  useEffect(() => {
+    loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode);
+  }, [appliedFromDate, appliedToDate, ledgerViewMode]);
+
+  useEffect(() => {
+    if (!activeLedgerItem) {
+      setModalTransactions([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingModalTx(true);
+    getDailyExportLedgerTransactions({
+      batchId: activeLedgerItem.batchId || undefined,
+      productId: activeLedgerItem.productId || undefined,
+      productName: activeLedgerItem.productName,
+      startDate: appliedFromDate,
+      endDate: appliedToDate,
+    })
+      .then((txs) => {
+        if (!cancelled) setModalTransactions(txs || []);
+      })
+      .catch((err) => {
+        console.error("Failed to load ledger transactions:", err);
+        if (!cancelled) setModalTransactions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingModalTx(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLedgerItem, appliedFromDate, appliedToDate]);
 
   const productIndex = useMemo(() => {
     return buildProductIndex(allBatches, allPurchases, allSales, allSalesReturns);
@@ -1132,552 +1196,8 @@ export default function DailyExport() {
     exportCSV(data, `daily-${type}${catSuffix}-${d}.csv`);
   };
 
-  // Compile transactions and ledger dynamically based on appliedFromDate & appliedToDate
-  const ledgerData = useMemo((): LedgerItem[] => {
-    if (ledgerViewMode === "product") {
-      return Array.from(productIndex.normToDisplayName.entries())
-        .map(([normName, productName]): LedgerItem => {
-        const category = productIndex.productCategories.get(normName) || "Other";
-        const transactions: LedgerTransaction[] = [];
-        const productBatches = productIndex.batchesByProduct.get(normName) || [];
-        const productPurchases = productIndex.purchasesByProduct.get(normName) || [];
-        const productSales = productIndex.salesByProduct.get(normName) || [];
-        const productReturns = productIndex.returnsByProduct.get(normName) || [];
+  // Ledger data is now computed on the backend via /api/daily-export/ledger
 
-        let currentAvailable = 0;
-        let isProductDeadStock = false;
-        let isProductCancelled = false;
-        let isProductNil = false;
-
-        const batchByNumber = new Map<string, StockBatch>();
-        for (let i = 0; i < productBatches.length; i++) {
-          const b = productBatches[i];
-          currentAvailable +=
-            Number(b.availableQty || 0) +
-            Number(b.displayQty || 0) +
-            Number(b.damageQty || 0);
-          if (b.isDeadStock) isProductDeadStock = true;
-          if (b.isCancelled) isProductCancelled = true;
-          if (b.isNil) isProductNil = true;
-          if (b.batchNumber) {
-            batchByNumber.set(String(b.batchNumber).trim(), b);
-          }
-        }
-        if (isProductDeadStock) {
-          isProductCancelled = false;
-          isProductNil = false;
-        } else if (isProductCancelled) {
-          isProductNil = false;
-        }
-
-        // A. Purchases (Stock Addition)
-        for (let i = 0; i < productPurchases.length; i++) {
-          const p = productPurchases[i];
-          const pDate = extractDateOnly(p.date);
-          if (pDate >= appliedFromDate && pDate <= appliedToDate) {
-            const bNum = p.batchNumber ? String(p.batchNumber).trim() : "0";
-            const matchingBatch = batchByNumber.get(bNum);
-            const desc = p.description || matchingBatch?.description || "";
-            const isNil = matchingBatch?.isNil || false;
-            const isCancelled = matchingBatch?.isCancelled || false;
-            const isDeadStock = matchingBatch?.isDeadStock || false;
-            const statusStr = isCancelled
-              ? " [Dead Stock]"
-              : isNil
-                ? " [Not next Folder]"
-                : isDeadStock
-                  ? " [Nil]"
-                  : "";
-            transactions.push({
-              id: p.id,
-              date: p.date,
-              type: "Addition",
-              qty: Number(p.quantity || 0),
-              description: `Purchase (Supplier: ${p.supplierName}, Batch: ${p.batchNumber}${statusStr}${desc ? `, Desc: ${desc}` : ""})`,
-              source: "purchase",
-              isNil,
-              isCancelled,
-              isDeadStock,
-            });
-          }
-        }
-
-        // B. Manual Batches / Initial Stock (Stock Addition)
-        for (let i = 0; i < productBatches.length; i++) {
-          const b = productBatches[i];
-          const bDate = extractDateOnly(b.date);
-          if (bDate >= appliedFromDate && bDate <= appliedToDate) {
-            const manualQty = getBatchManualQty(b, productIndex);
-            if (manualQty > 0) {
-              const desc = b.description || "";
-              const isNil = b.isNil || false;
-              const isCancelled = b.isCancelled || false;
-              const isDeadStock = b.isDeadStock || false;
-              const statusStr = isCancelled
-                ? " [Dead Stock]"
-                : isNil
-                  ? " [Not next Folder]"
-                  : isDeadStock
-                    ? " [Nil]"
-                    : "";
-              transactions.push({
-                id: b.id,
-                date: b.date,
-                type: "Addition",
-                qty: manualQty,
-                description: `Initial Stock / Manual Entry (Batch: ${b.batchNumber}, Supplier: ${b.supplier}${statusStr}${desc ? `, Desc: ${desc}` : ""})`,
-                source: "batch",
-                isNil,
-                isCancelled,
-                isDeadStock,
-              });
-            }
-          }
-        }
-
-        // C. Sales Recorded (Stock Subtraction) & Cancellations (Stock Addition)
-        for (let i = 0; i < productSales.length; i++) {
-          const s = productSales[i];
-          const bNum = s.batchNo ? String(s.batchNo).trim() : "";
-          const matchingBatch = bNum ? batchByNumber.get(bNum) : productBatches[0];
-          const desc =
-            s.description || s.remarks || matchingBatch?.description || "";
-          const isCancelled =
-            s.status === "Cancelled" || matchingBatch?.isCancelled || false;
-          const isNil = !isCancelled && (matchingBatch?.isNil || false);
-          const isDeadStock = matchingBatch?.isDeadStock || false;
-          const orderStatus = isCancelled
-            ? "Dead Stock"
-            : isNil
-              ? "Not next Folder"
-              : isDeadStock
-                ? "Nil"
-                : s.status;
-
-          const sDate = extractDateOnly(
-            s.orderDate || s.estimatedDeliveryDate || s.createdAt
-          );
-
-          // 1. Record the sale subtraction
-          if (sDate >= appliedFromDate && sDate <= appliedToDate) {
-            transactions.push({
-              id: s.id,
-              date: s.orderDate || sDate,
-              type: "Subtraction",
-              qty: Number(s.orderedQty || 0),
-              description: `Sale Recorded (Order: ${s.orderNo}, Customer: ${s.customer}, Batch: ${s.batchNo || "0"}, Status: ${orderStatus}${desc ? `, Desc: ${desc}` : ""})`,
-              source: "sale",
-              isNil,
-              isCancelled,
-              isDeadStock,
-            });
-          }
-
-          // 2. If cancelled, record the cancellation addition
-          if (s.status === "Cancelled") {
-            const cancelDate = extractDateOnly(s.updatedAt || s.orderDate);
-            if (cancelDate >= appliedFromDate && cancelDate <= appliedToDate) {
-              transactions.push({
-                id: `${s.id}-cancel`,
-                date: cancelDate,
-                type: "Addition",
-                qty: Number(s.orderedQty || 0),
-                description: `Sale Cancelled / Restored (Order: ${s.orderNo}, Customer: ${s.customer}, Status: Cancelled${desc ? `, Desc: ${desc}` : ""})`,
-                source: "challan_cancel",
-                isCancelled: true,
-              });
-            }
-          }
-        }
-
-        // D. Sales Returns (Stock Addition)
-        for (let i = 0; i < productReturns.length; i++) {
-          const r = productReturns[i];
-          const rDate = extractDateOnly(r.receiveDate);
-          if (rDate >= appliedFromDate && rDate <= appliedToDate) {
-            transactions.push({
-              id: r.id,
-              date: r.receiveDate,
-              type: "Addition",
-              qty: Number(r.quantity || 0),
-              description: `Sales Return (Client: ${r.clientName}, Batch: ${r.batchNo || "N/A"}, Notes: ${r.notes || ""})`,
-              source: "sales_return",
-            });
-          }
-        }
-
-        // Sort chronologically
-        transactions.sort((a, b) => {
-          const dateA = a.date ? new Date(a.date).getTime() : 0;
-          const dateB = b.date ? new Date(b.date).getTime() : 0;
-          return dateA - dateB;
-        });
-
-        let totalAdditions = 0;
-        let totalSubtractions = 0;
-        for (let i = 0; i < transactions.length; i++) {
-          const t = transactions[i];
-          if (t.type === "Addition") {
-            totalAdditions += t.qty;
-          } else {
-            totalSubtractions += t.qty;
-          }
-        }
-
-        // Format sequence like "2+ 5- 4+"
-        const sequence = transactions
-          .map((t) => `${t.qty}${t.type === "Addition" ? "+" : "-"}`)
-          .join(" ");
-
-        const stockSnap = computeClosingStockForProductIndexed({
-          normName,
-          targetDate: appliedToDate,
-          index: productIndex,
-        });
-
-        const priorDate = getPreviousDay(appliedFromDate);
-        const priorSnap = computeClosingStockForProductIndexed({
-          normName,
-          targetDate: priorDate,
-          index: productIndex,
-        });
-        const openingStock = priorSnap.closingTotalStock;
-        const netChange = totalAdditions - totalSubtractions;
-        const expectedClosing = openingStock + netChange;
-        const isMismatch = expectedClosing !== stockSnap.closingTotalStock;
-        const discrepancy = expectedClosing - stockSnap.closingTotalStock;
-
-        const details = transactions
-          .map(
-            (t) =>
-              `[${t.date}] ${t.qty}${t.type === "Addition" ? "+" : "-"} (${t.description})`,
-          )
-          .join("; ");
-
-        return {
-          productName,
-          category,
-          isDeadStock: isProductDeadStock,
-          isNil: isProductNil,
-          isCancelled: isProductCancelled,
-          currentAvailable,
-          openingStock,
-          closingStockAtEnd: stockSnap.closingTotalStock,
-          closingAvailableAtEnd: stockSnap.closingAvailableQty,
-          closingHoldAtEnd: stockSnap.closingHoldQty,
-          totalAdditions,
-          totalSubtractions,
-          netChange,
-          expectedClosing,
-          isMismatch,
-          discrepancy,
-          sequence: sequence || "-",
-          details: details || "No transactions in range",
-          transactions,
-        };
-      })
-      .sort((a, b) => a.productName.localeCompare(b.productName));
-    }
-
-    // Product + Batch mode: render a separate ledger row for each distinct product-and-batch combination
-    const items: LedgerItem[] = [];
-
-    Array.from(productIndex.normToDisplayName.entries()).forEach(
-      ([normName, productName]) => {
-        const productBatches = productIndex.batchesByProduct.get(normName) || [];
-        const productPurchases = productIndex.purchasesByProduct.get(normName) || [];
-        const productSales = productIndex.salesByProduct.get(normName) || [];
-        const productReturns = productIndex.returnsByProduct.get(normName) || [];
-
-        // Collect all distinct batch identifiers for this product
-        const batchMap = new Map<string, string>(); // normBatchKey -> displayBatch
-        for (let i = 0; i < productBatches.length; i++) {
-          const b = productBatches[i];
-          const bVal = b.batchNumber ? String(b.batchNumber).trim() : "0";
-          const normK = bVal.toLowerCase();
-          if (!batchMap.has(normK)) batchMap.set(normK, bVal);
-        }
-        for (let i = 0; i < productPurchases.length; i++) {
-          const p = productPurchases[i];
-          const bVal = p.batchNumber ? String(p.batchNumber).trim() : "0";
-          const normK = bVal.toLowerCase();
-          if (!batchMap.has(normK)) batchMap.set(normK, bVal);
-        }
-        for (let i = 0; i < productSales.length; i++) {
-          const s = productSales[i];
-          const bVal = getTransactionBatch(s.batchNo, productBatches);
-          const normK = bVal.toLowerCase();
-          if (!batchMap.has(normK)) batchMap.set(normK, bVal);
-        }
-        for (let i = 0; i < productReturns.length; i++) {
-          const r = productReturns[i];
-          const bVal = getTransactionBatch(r.batchNo, productBatches);
-          const normK = bVal.toLowerCase();
-          if (!batchMap.has(normK)) batchMap.set(normK, bVal);
-        }
-
-        const baseCategory = productIndex.productCategories.get(normName) || "Other";
-
-        batchMap.forEach((displayBatch, normBatch) => {
-          const matchingBatches = productBatches.filter(
-            (b) => (b.batchNumber ? String(b.batchNumber).trim().toLowerCase() : "0") === normBatch
-          );
-          const matchingPurchases = productPurchases.filter(
-            (p) => (p.batchNumber ? String(p.batchNumber).trim().toLowerCase() : "0") === normBatch
-          );
-          const matchingSales = productSales.filter(
-            (s) => getTransactionBatch(s.batchNo, productBatches).toLowerCase() === normBatch
-          );
-          const matchingReturns = productReturns.filter(
-            (r) => getTransactionBatch(r.batchNo, productBatches).toLowerCase() === normBatch
-          );
-
-          let currentAvailable = 0;
-          let isProductDeadStock = false;
-          let isProductCancelled = false;
-          let isProductNil = false;
-
-          for (let i = 0; i < matchingBatches.length; i++) {
-            const b = matchingBatches[i];
-            currentAvailable +=
-              Number(b.availableQty || 0) +
-              Number(b.displayQty || 0) +
-              Number(b.damageQty || 0);
-            if (b.isDeadStock) isProductDeadStock = true;
-            if (b.isCancelled) isProductCancelled = true;
-            if (b.isNil) isProductNil = true;
-          }
-          if (isProductDeadStock) {
-            isProductCancelled = false;
-            isProductNil = false;
-          } else if (isProductCancelled) {
-            isProductNil = false;
-          }
-
-          const category = matchingBatches[0]?.category || baseCategory;
-          const transactions: LedgerTransaction[] = [];
-
-          // A. Purchases (Stock Addition)
-          for (let i = 0; i < matchingPurchases.length; i++) {
-            const p = matchingPurchases[i];
-            const pDate = extractDateOnly(p.date);
-            if (pDate >= appliedFromDate && pDate <= appliedToDate) {
-              const matchingBatch = matchingBatches[0];
-              const desc = p.description || matchingBatch?.description || "";
-              const isNil = matchingBatch?.isNil || false;
-              const isCancelled = matchingBatch?.isCancelled || false;
-              const isDeadStock = matchingBatch?.isDeadStock || false;
-              const statusStr = isCancelled
-                ? " [Dead Stock]"
-                : isNil
-                  ? " [Not next Folder]"
-                  : isDeadStock
-                    ? " [Nil]"
-                    : "";
-              transactions.push({
-                id: p.id,
-                date: p.date,
-                type: "Addition",
-                qty: Number(p.quantity || 0),
-                description: `Purchase (Supplier: ${p.supplierName}, Batch: ${p.batchNumber || displayBatch}${statusStr}${desc ? `, Desc: ${desc}` : ""})`,
-                source: "purchase",
-                isNil,
-                isCancelled,
-                isDeadStock,
-              });
-            }
-          }
-
-          // B. Manual Batches / Initial Stock (Stock Addition)
-          for (let i = 0; i < matchingBatches.length; i++) {
-            const b = matchingBatches[i];
-            const bDate = extractDateOnly(b.date);
-            if (bDate >= appliedFromDate && bDate <= appliedToDate) {
-              const manualQty = getBatchManualQty(b, productIndex);
-              if (manualQty > 0) {
-                const desc = b.description || "";
-                const isNil = b.isNil || false;
-                const isCancelled = b.isCancelled || false;
-                const isDeadStock = b.isDeadStock || false;
-                const statusStr = isCancelled
-                  ? " [Dead Stock]"
-                  : isNil
-                    ? " [Not next Folder]"
-                    : isDeadStock
-                      ? " [Nil]"
-                      : "";
-                transactions.push({
-                  id: b.id,
-                  date: b.date,
-                  type: "Addition",
-                  qty: manualQty,
-                  description: `Initial Stock / Manual Entry (Batch: ${b.batchNumber || displayBatch}, Supplier: ${b.supplier}${statusStr}${desc ? `, Desc: ${desc}` : ""})`,
-                  source: "batch",
-                  isNil,
-                  isCancelled,
-                  isDeadStock,
-                });
-              }
-            }
-          }
-
-          // C. Sales Recorded (Stock Subtraction) & Cancellations (Stock Addition)
-          for (let i = 0; i < matchingSales.length; i++) {
-            const s = matchingSales[i];
-            const matchingBatch = matchingBatches[0];
-            const desc =
-              s.description || s.remarks || matchingBatch?.description || "";
-            const isCancelled =
-              s.status === "Cancelled" || matchingBatch?.isCancelled || false;
-            const isNil = !isCancelled && (matchingBatch?.isNil || false);
-            const isDeadStock = matchingBatch?.isDeadStock || false;
-            const orderStatus = isCancelled
-              ? "Dead Stock"
-              : isNil
-                ? "Not next Folder"
-                : isDeadStock
-                  ? "Nil"
-                  : s.status;
-
-            const sDate = extractDateOnly(
-              s.orderDate || s.estimatedDeliveryDate || s.createdAt
-            );
-
-            // 1. Record the sale subtraction
-            if (sDate >= appliedFromDate && sDate <= appliedToDate) {
-              transactions.push({
-                id: s.id,
-                date: s.orderDate || sDate,
-                type: "Subtraction",
-                qty: Number(s.orderedQty || 0),
-                description: `Sale Recorded (Order: ${s.orderNo}, Customer: ${s.customer}, Batch: ${s.batchNo || displayBatch}, Status: ${orderStatus}${desc ? `, Desc: ${desc}` : ""})`,
-                source: "sale",
-                isNil,
-                isCancelled,
-                isDeadStock,
-              });
-            }
-
-            // 2. If cancelled, record the cancellation addition
-            if (s.status === "Cancelled") {
-              const cancelDate = extractDateOnly(s.updatedAt || s.orderDate);
-              if (cancelDate >= appliedFromDate && cancelDate <= appliedToDate) {
-                transactions.push({
-                  id: `${s.id}-cancel`,
-                  date: cancelDate,
-                  type: "Addition",
-                  qty: Number(s.orderedQty || 0),
-                  description: `Sale Cancelled / Restored (Order: ${s.orderNo}, Customer: ${s.customer}, Status: Cancelled${desc ? `, Desc: ${desc}` : ""})`,
-                  source: "challan_cancel",
-                  isCancelled: true,
-                });
-              }
-            }
-          }
-
-          // D. Sales Returns (Stock Addition)
-          for (let i = 0; i < matchingReturns.length; i++) {
-            const r = matchingReturns[i];
-            const rDate = extractDateOnly(r.receiveDate);
-            if (rDate >= appliedFromDate && rDate <= appliedToDate) {
-              transactions.push({
-                id: r.id,
-                date: r.receiveDate,
-                type: "Addition",
-                qty: Number(r.quantity || 0),
-                description: `Sales Return (Client: ${r.clientName}, Batch: ${r.batchNo || displayBatch}, Notes: ${r.notes || ""})`,
-                source: "sales_return",
-              });
-            }
-          }
-
-          // Sort chronologically
-          transactions.sort((a, b) => {
-            const dateA = a.date ? new Date(a.date).getTime() : 0;
-            const dateB = b.date ? new Date(b.date).getTime() : 0;
-            return dateA - dateB;
-          });
-
-          let totalAdditions = 0;
-          let totalSubtractions = 0;
-          for (let i = 0; i < transactions.length; i++) {
-            const t = transactions[i];
-            if (t.type === "Addition") {
-              totalAdditions += t.qty;
-            } else {
-              totalSubtractions += t.qty;
-            }
-          }
-
-          const sequence = transactions
-            .map((t) => `${t.qty}${t.type === "Addition" ? "+" : "-"}`)
-            .join(" ");
-
-          const stockSnap = computeClosingStockForBatchIndexed({
-            normName,
-            normBatch,
-            targetDate: appliedToDate,
-            index: productIndex,
-          });
-
-          const priorDate = getPreviousDay(appliedFromDate);
-          const priorSnap = computeClosingStockForBatchIndexed({
-            normName,
-            normBatch,
-            targetDate: priorDate,
-            index: productIndex,
-          });
-
-          const openingStock = priorSnap.closingTotalStock;
-          const netChange = totalAdditions - totalSubtractions;
-          const expectedClosing = openingStock + netChange;
-          const isMismatch = expectedClosing !== stockSnap.closingTotalStock;
-          const discrepancy = expectedClosing - stockSnap.closingTotalStock;
-
-          const details = transactions
-            .map(
-              (t) =>
-                `[${t.date}] ${t.qty}${t.type === "Addition" ? "+" : "-"} (${t.description})`
-            )
-            .join("; ");
-
-          items.push({
-            productName,
-            batchNo: displayBatch,
-            category,
-            isDeadStock: isProductDeadStock,
-            isNil: isProductNil,
-            isCancelled: isProductCancelled,
-            currentAvailable,
-            openingStock,
-            closingStockAtEnd: stockSnap.closingTotalStock,
-            closingAvailableAtEnd: stockSnap.closingAvailableQty,
-            closingHoldAtEnd: stockSnap.closingHoldQty,
-            totalAdditions,
-            totalSubtractions,
-            netChange,
-            expectedClosing,
-            isMismatch,
-            discrepancy,
-            sequence: sequence || "-",
-            details: details || "No transactions in range",
-            transactions,
-          });
-        });
-      }
-    );
-
-    return items.sort((a, b) => {
-      const pComp = a.productName.localeCompare(b.productName);
-      if (pComp !== 0) return pComp;
-      return (a.batchNo || "").localeCompare(b.batchNo || "");
-    });
-  }, [
-    productIndex,
-    appliedFromDate,
-    appliedToDate,
-    ledgerViewMode,
-  ]);
 
   // Count of products where Opening Stock + Net Change in range doesn't match the closing stock
   const mismatchCount = useMemo(() => {
@@ -1838,11 +1358,17 @@ export default function DailyExport() {
     return filteredLedger.slice(start, start + ledgerPageSize);
   }, [filteredLedger, ledgerPage, ledgerPageSize]);
 
-  // Find the selected product's calculated details live so modal stays synced after deletes
+  // Find the selected product's calculated details live so modal stays synced
   const selectedProductLedger = useMemo(() => {
     if (!activeLedgerItem) return null;
     return (
       ledgerData.find((item) => {
+        if (activeLedgerItem.batchId && item.batchId) {
+          return item.batchId === activeLedgerItem.batchId;
+        }
+        if (activeLedgerItem.productId && item.productId && !activeLedgerItem.batchNo) {
+          return item.productId === activeLedgerItem.productId;
+        }
         if (item.productName.toLowerCase().trim() !== activeLedgerItem.productName.toLowerCase().trim()) {
           return false;
         }
@@ -1862,10 +1388,8 @@ export default function DailyExport() {
     const formatted = filteredLedger.map((item) => {
       const baseObj: Record<string, any> = {
         "Product Name": item.productName,
+        "Batch Number": item.batchNo || "0",
       };
-      if (ledgerViewMode === "product_batch") {
-        baseObj["Batch Number"] = item.batchNo || "0";
-      }
       baseObj["Category"] = item.category;
       baseObj["Is Not next Folder"] = item.isNil ? "Yes" : "No";
       baseObj["Is Dead Stock"] = item.isCancelled ? "Yes" : "No";
@@ -2590,9 +2114,7 @@ export default function DailyExport() {
                 <TableHeader className="bg-muted/50 sticky top-0 z-10">
                   <TableRow>
                     <TableHead>Product Name</TableHead>
-                    {ledgerViewMode === "product_batch" && (
-                      <TableHead className="font-bold text-slate-800">Batch No</TableHead>
-                    )}
+                    <TableHead className="font-bold text-slate-800">Batch No</TableHead>
                     <TableHead>Category</TableHead>
                     <TableHead className="text-right text-slate-700">
                       Opening ({formatDateDDMMYYYY(appliedFromDate)})
@@ -2617,7 +2139,7 @@ export default function DailyExport() {
                   {isLoading ? (
                     <TableRow>
                       <TableCell
-                        colSpan={ledgerViewMode === "product_batch" ? 10 : 9}
+                        colSpan={10}
                         className="text-center text-muted-foreground py-8"
                       >
                         Loading transaction data...
@@ -2626,7 +2148,7 @@ export default function DailyExport() {
                   ) : filteredLedger.length === 0 ? (
                     <TableRow>
                       <TableCell
-                        colSpan={ledgerViewMode === "product_batch" ? 10 : 9}
+                        colSpan={10}
                         className="text-center text-muted-foreground py-8"
                       >
                         {ledgerViewMode === "product_batch"
@@ -2637,7 +2159,7 @@ export default function DailyExport() {
                   ) : (
                     paginatedLedger.map((item) => (
                       <TableRow
-                        key={`${item.productName}_${item.batchNo || "all"}`}
+                        key={item.batchId || item.productId || `${item.productName}_${item.batchNo || "all"}`}
                         className={`transition-colors ${
                           item.isDeadStock
                             ? "bg-slate-400/90 text-slate-900 hover:bg-slate-500/90 border-slate-300"
@@ -2655,13 +2177,11 @@ export default function DailyExport() {
                             <span>{item.productName}</span>
                           </div>
                         </TableCell>
-                        {ledgerViewMode === "product_batch" && (
-                          <TableCell className="font-mono text-xs font-semibold text-slate-700">
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">
-                              {item.batchNo || "0"}
-                            </span>
-                          </TableCell>
-                        )}
+                        <TableCell className="font-mono text-xs font-semibold text-slate-700">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">
+                            {item.batchNo || "0"}
+                          </span>
+                        </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
                           {item.category}
                         </TableCell>
@@ -2732,6 +2252,8 @@ export default function DailyExport() {
                             className="h-8 text-primary hover:bg-primary/10 gap-1"
                             onClick={() =>
                               setActiveLedgerItem({
+                                productId: item.productId,
+                                batchId: item.batchId,
                                 productName: item.productName,
                                 batchNo: item.batchNo,
                               })
@@ -2867,7 +2389,13 @@ export default function DailyExport() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {!selectedProductLedger?.transactions.length ? (
+                  {isLoadingModalTx ? (
+                    <TableRow>
+                      <TableCell colSpan={4} className="text-center text-muted-foreground py-6">
+                        Loading transactions...
+                      </TableCell>
+                    </TableRow>
+                  ) : !modalTransactions.length ? (
                     <TableRow>
                       <TableCell
                         colSpan={4}
@@ -2877,7 +2405,7 @@ export default function DailyExport() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    selectedProductLedger.transactions.map((t) => {
+                    modalTransactions.map((t) => {
                       const isCanc =
                         t.isCancelled ||
                         t.description.includes("[Dead Stock]") ||

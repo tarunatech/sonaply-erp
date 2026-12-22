@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { addSale, addSaleBulk, addClient, getBatches, getClients, getSales, getChallans, addHold, cancelHold, updateHoldGroup, updateSale, deleteSale, deleteChallanGroup, exportCSV, confirmSale, deliverSale, updateChallanGroup, updateDeliveredOrderGroup, updateOrderGroup, Sale, Client, StockBatch, Challan, generateWhatsAppLink, getLocalDateString } from "@/lib/store";
+import { addSale, addSaleBulk, addClient, getBatches, getClients, getSales, getChallans, getRecentBatchUpdateProducts, addHold, cancelHold, updateHoldGroup, updateSale, deleteSale, deleteChallanGroup, exportCSV, confirmSale, deliverSale, updateChallanGroup, updateDeliveredOrderGroup, updateOrderGroup, Sale, Client, StockBatch, Challan, generateWhatsAppLink, getLocalDateString } from "@/lib/store";
 import { Hand } from "lucide-react";
 
 import { printElement } from "@/lib/print";
@@ -118,6 +118,8 @@ export default function SalesPage() {
   const [sales, setSales] = useState<Sale[]>([]);
   const [challans, setChallans] = useState<Challan[]>([]);
   const [allBatches, setAllBatches] = useState<StockBatch[]>([]);
+  const [recentUpdatedProductIds, setRecentUpdatedProductIds] = useState<Set<string>>(new Set());
+  const [recentUpdatedProductNames, setRecentUpdatedProductNames] = useState<Set<string>>(new Set());
   const [editingSale, setEditingSale] = useState<any>(null);
   const productInputsRef = useRef<(HTMLInputElement | null)[]>([]);
   const orderDateRef = useRef<HTMLButtonElement>(null);
@@ -162,6 +164,23 @@ export default function SalesPage() {
   const refreshBatches = useCallback(() => getBatches().then(setAllBatches), []);
   const refreshClients = useCallback(() => getClients().then(setAllClients), []);
   const refreshChallans = useCallback(() => getChallans().then(setChallans), []);
+  const refreshRecentBatchUpdates = useCallback(() => {
+    getRecentBatchUpdateProducts()
+      .then((res) => {
+        setRecentUpdatedProductIds(new Set(res.productIds || []));
+        setRecentUpdatedProductNames(
+          new Set((res.productNames || []).map((n) => n.toLowerCase().trim())),
+        );
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshRecentBatchUpdates();
+    const handleStockUpdate = () => refreshRecentBatchUpdates();
+    window.addEventListener("erp-stock-updated", handleStockUpdate);
+    return () => window.removeEventListener("erp-stock-updated", handleStockUpdate);
+  }, [refreshRecentBatchUpdates]);
 
   useEffect(() => {
     if (location.state?.editHold) {
@@ -833,6 +852,7 @@ export default function SalesPage() {
       } else {
         refreshSales();
         refreshClients();
+        refreshRecentBatchUpdates();
       }
     } catch (err: any) {
       toast({ title: "Error", description: err.message || "Failed to record sale", variant: "destructive" });
@@ -1601,6 +1621,9 @@ export default function SalesPage() {
                                     const { batch: b, category, label } = sug;
                                     const statusInfo = getBatchStatusInfo(b);
                                     const isSelected = selectedSuggestionIndex === i;
+                                    const isRecentlyUpdated =
+                                      (b.productId && recentUpdatedProductIds.has(b.productId)) ||
+                                      recentUpdatedProductNames.has((b.productName || "").toLowerCase().trim());
                                     return (
                                       <div 
                                         key={`${b.id}-${category}-${i}`} 
@@ -1644,8 +1667,18 @@ export default function SalesPage() {
                                             )}
                                           </div>
                                         </div>
-                                        <div className={`text-xs mt-0.5 font-medium ${statusInfo ? 'text-slate-700' : isSelected ? 'text-slate-800' : 'text-muted-foreground'}`}>
-                                          Batch: <span className="font-semibold text-slate-800">{b.batchNumber}</span> | <span className="text-blue-700 font-bold bg-blue-50 px-1 rounded">{label}</span>
+                                        <div className={`text-xs mt-0.5 font-medium flex items-center flex-wrap gap-1 ${statusInfo ? 'text-slate-700' : isSelected ? 'text-slate-800' : 'text-muted-foreground'}`}>
+                                          <span>Batch: <span className="font-semibold text-slate-800">{b.batchNumber}</span></span>
+                                          {isRecentlyUpdated && (
+                                            <>
+                                              <span>|</span>
+                                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                                                Recently Updated
+                                              </span>
+                                            </>
+                                          )}
+                                          <span>|</span>
+                                          <span className="text-blue-700 font-bold bg-blue-50 px-1 rounded">{label}</span>
                                         </div>
                                         <div className={`flex flex-wrap gap-x-2 gap-y-0.5 text-xs mt-1 p-1 rounded font-medium ${
                                           statusInfo 

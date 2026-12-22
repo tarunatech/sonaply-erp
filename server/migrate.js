@@ -854,6 +854,18 @@ async function migrate() {
       }
     }
 
+    console.log('Step 16: Running Milestone 1 permanent batch identity & backfill...');
+    const { applyMilestone1Migration } = require('./migrations/milestone1_batch_identity');
+    const m1Summary = await applyMilestone1Migration();
+    console.log('Milestone 1 summary:', m1Summary);
+
+    console.log('Step 17: Ensuring batch_rename_history notification columns...');
+    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS product_id UUID REFERENCES products(id)');
+    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS is_consumed BOOLEAN NOT NULL DEFAULT FALSE');
+    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ');
+    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS consumed_sale_id UUID REFERENCES sales(id)');
+    await db.query('CREATE INDEX IF NOT EXISTS idx_batch_rename_history_pending ON batch_rename_history(product_id) WHERE is_consumed = FALSE');
+
     console.log('✅ All migrations applied successfully!');
   } catch (err) {
     console.error('❌ Database migration failed:', err);
