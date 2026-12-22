@@ -1027,6 +1027,49 @@ export const getCurrentUser = (): User | null => {
 };
 
 // Export CSV
+export const getRecentBatchUpdateProducts = () =>
+  request<{ productIds: string[]; productNames: string[] }>(
+    "/sales/recent-batch-updates",
+  );
+
+export const getDailyExportLedger = (params: {
+  startDate: string;
+  endDate: string;
+  viewMode?: "product" | "product_batch";
+  category?: string;
+  search?: string;
+}) => {
+  const qs = new URLSearchParams();
+  qs.set("startDate", params.startDate);
+  qs.set("endDate", params.endDate);
+  if (params.viewMode) qs.set("viewMode", params.viewMode);
+  if (params.category && params.category !== "all") qs.set("category", params.category);
+  if (params.search && params.search.trim()) qs.set("search", params.search.trim());
+  return request<{
+    startDate: string;
+    endDate: string;
+    viewMode: string;
+    isHistoricalEnd: boolean;
+    items: any[];
+  }>(`/daily-export/ledger?${qs.toString()}`);
+};
+
+export const getDailyExportLedgerTransactions = (params: {
+  batchId?: string | null;
+  productId?: string | null;
+  productName?: string;
+  startDate: string;
+  endDate: string;
+}) => {
+  const qs = new URLSearchParams();
+  qs.set("startDate", params.startDate);
+  qs.set("endDate", params.endDate);
+  if (params.batchId) qs.set("batchId", params.batchId);
+  if (params.productId) qs.set("productId", params.productId);
+  if (params.productName) qs.set("productName", params.productName);
+  return request<any[]>(`/daily-export/ledger/transactions?${qs.toString()}`);
+};
+
 export const exportCSV = (
   data: Record<string, unknown>[],
   filename: string,

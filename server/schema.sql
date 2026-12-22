@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS batches (
 
 CREATE TABLE IF NOT EXISTS purchases (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID REFERENCES products(id),
+  batch_id UUID REFERENCES batches(id),
   supplier_name TEXT NOT NULL,
   supplier_phone TEXT,
   product_name TEXT NOT NULL,
@@ -55,6 +57,8 @@ CREATE TABLE IF NOT EXISTS purchases (
 
 CREATE TABLE IF NOT EXISTS sales (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID REFERENCES products(id),
+  batch_id UUID REFERENCES batches(id),
   order_no TEXT,
   customer TEXT NOT NULL,
   client_phone TEXT,
@@ -82,6 +86,8 @@ CREATE TABLE IF NOT EXISTS sales (
 
   CREATE TABLE IF NOT EXISTS sales_returns (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id UUID REFERENCES products(id),
+    batch_id UUID REFERENCES batches(id),
     client_name TEXT NOT NULL,
     client_phone TEXT,
     price_category TEXT,
@@ -95,6 +101,8 @@ CREATE TABLE IF NOT EXISTS sales (
 
   CREATE TABLE IF NOT EXISTS challans (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id UUID REFERENCES products(id),
+    batch_id UUID REFERENCES batches(id),
     challan_no TEXT NOT NULL,
     sales_id UUID REFERENCES sales(id),
     customer TEXT NOT NULL,
@@ -130,6 +138,8 @@ CREATE TABLE IF NOT EXISTS sales (
 
   CREATE TABLE IF NOT EXISTS holds (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id UUID REFERENCES products(id),
+    batch_id UUID REFERENCES batches(id),
     client_name TEXT NOT NULL,
     client_phone TEXT,
     product_name TEXT NOT NULL, 
@@ -148,6 +158,19 @@ CREATE TABLE IF NOT EXISTS sales (
   created_by TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS batch_rename_history (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  batch_id UUID NOT NULL REFERENCES batches(id),
+  product_id UUID REFERENCES products(id),
+  old_batch_number TEXT NOT NULL,
+  new_batch_number TEXT NOT NULL,
+  changed_by TEXT,
+  changed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  is_consumed BOOLEAN NOT NULL DEFAULT FALSE,
+  consumed_at TIMESTAMPTZ,
+  consumed_sale_id UUID REFERENCES sales(id)
 );
 
 -- Seed initial admin user
@@ -185,4 +208,19 @@ CREATE INDEX IF NOT EXISTS idx_challans_delivery_date ON challans(delivery_date 
 CREATE INDEX IF NOT EXISTS idx_sales_pending_status ON sales(status, pending_qty) WHERE status != 'Cancelled';
 CREATE INDEX IF NOT EXISTS idx_challan_notes_status ON challan_notes(status);
 CREATE INDEX IF NOT EXISTS idx_challan_notes_created_at ON challan_notes(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_batches_product_id ON batches(product_id);
+CREATE INDEX IF NOT EXISTS idx_batches_prod_id_norm_batch ON batches(product_id, LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))));
+CREATE INDEX IF NOT EXISTS idx_purchases_batch_id ON purchases(batch_id);
+CREATE INDEX IF NOT EXISTS idx_purchases_product_id ON purchases(product_id);
+CREATE INDEX IF NOT EXISTS idx_sales_batch_id ON sales(batch_id);
+CREATE INDEX IF NOT EXISTS idx_sales_product_id ON sales(product_id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_batch_id ON sales_returns(batch_id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_product_id ON sales_returns(product_id);
+CREATE INDEX IF NOT EXISTS idx_challans_batch_id ON challans(batch_id);
+CREATE INDEX IF NOT EXISTS idx_challans_product_id ON challans(product_id);
+CREATE INDEX IF NOT EXISTS idx_holds_batch_id ON holds(batch_id);
+CREATE INDEX IF NOT EXISTS idx_holds_product_id ON holds(product_id);
+CREATE INDEX IF NOT EXISTS idx_batch_rename_history_batch_id ON batch_rename_history(batch_id);
+CREATE INDEX IF NOT EXISTS idx_batch_rename_history_changed_at ON batch_rename_history(changed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_batch_rename_history_pending ON batch_rename_history(product_id) WHERE is_consumed = FALSE;
 

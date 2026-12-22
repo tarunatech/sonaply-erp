@@ -872,12 +872,10 @@ export default function StockList() {
   const handleEditSave = async () => {
     if (editingBatch) {
       try {
-        const todayDate = getLocalDateString();
         const finalBatch = {
           ...editingBatch,
           batchNumber: editingBatch.batchNumber?.trim() || "0",
           status: editingBatch.status || "Active",
-          date: todayDate,
         };
         const originalBatch = batches.find((b) => b.id === finalBatch.id);
         if (originalBatch) {
