@@ -52,8 +52,8 @@ export default function DeliveredDeliveries() {
     return map;
   }, [sales]);
 
-  const filteredChallans = useMemo(() => {
-    const sorted = [...challans].sort((a, b) => {
+  const sortedChallans = useMemo(() => {
+    return [...challans].sort((a, b) => {
       const saleA = salesMap.get(a.salesId);
       const saleB = salesMap.get(b.salesId);
       const dateA = a.deliveredAt || a.deliveryDate || saleA?.deliveredAt || saleA?.updatedAt || a.createdAt || "";
@@ -62,9 +62,12 @@ export default function DeliveredDeliveries() {
       if (dateCompare !== 0) return dateCompare;
       return (b.challanNo || '').localeCompare(a.challanNo || '', undefined, { numeric: true, sensitivity: "base" });
     });
-    if (!filter) return sorted;
+  }, [challans, salesMap]);
+
+  const filteredChallans = useMemo(() => {
+    if (!filter) return sortedChallans;
     const f = filter.toLowerCase().trim();
-    return sorted.filter(c => {
+    return sortedChallans.filter(c => {
       const sale = salesMap.get(c.salesId);
       const orderNo = sale?.orderNo || "";
       const billNo = c.billNo || "";
@@ -83,11 +86,13 @@ export default function DeliveredDeliveries() {
              challanDateStr.toLowerCase().includes(f) ||
              formattedChallanDate.toLowerCase().includes(f);
     });
-  }, [challans, salesMap, filter]);
+  }, [sortedChallans, salesMap, filter]);
 
-  const groupedChallans = useMemo(() => {
+  // Group ALL delivered challans first before applying search filters so editing a group
+  // never omits sibling products from the same delivered challan.
+  const allGroupedChallans = useMemo(() => {
     const groups: Record<string, Challan[]> = {};
-    filteredChallans.forEach((c) => {
+    sortedChallans.forEach((c) => {
       if (Number(c.quantity) <= 0) return;
       if (!groups[c.challanNo]) groups[c.challanNo] = [];
       groups[c.challanNo].push(c);
@@ -142,7 +147,40 @@ export default function DeliveredDeliveries() {
         if (timeA !== timeB) return timeB - timeA;
         return b.challanNo.localeCompare(a.challanNo, undefined, { numeric: true, sensitivity: "base" });
       });
-  }, [filteredChallans, salesMap]);
+  }, [sortedChallans, salesMap]);
+
+  const groupedChallans = useMemo(() => {
+    if (!filter || !filter.trim()) return allGroupedChallans;
+    const f = filter.toLowerCase().trim();
+    return allGroupedChallans.filter((group) => {
+      const billNo = group.billNo || "";
+      const delDateStr = group.deliveryDate || (group.deliveredAt ? String(group.deliveredAt).slice(0, 10) : "");
+      const formattedDelDate = delDateStr ? formatLocalDate(delDateStr) : "";
+      const challanDateStr = group.createdAt ? String(group.createdAt).slice(0, 10) : "";
+      const formattedChallanDate = challanDateStr ? formatLocalDate(challanDateStr) : "";
+
+      if (
+        (group.customer || "").toLowerCase().includes(f) ||
+        (group.challanNo || "").toLowerCase().includes(f) ||
+        billNo.toLowerCase().includes(f) ||
+        delDateStr.toLowerCase().includes(f) ||
+        formattedDelDate.toLowerCase().includes(f) ||
+        challanDateStr.toLowerCase().includes(f) ||
+        formattedChallanDate.toLowerCase().includes(f)
+      ) {
+        return true;
+      }
+
+      return group.items.some((c) => {
+        const sale = salesMap.get(c.salesId);
+        const orderNo = sale?.orderNo || "";
+        return (
+          (c.product || "").toLowerCase().includes(f) ||
+          orderNo.toLowerCase().includes(f)
+        );
+      });
+    });
+  }, [allGroupedChallans, filter, salesMap]);
 
   const totalPages = Math.max(1, Math.ceil(groupedChallans.length / pageSize));
 
@@ -315,6 +353,7 @@ export default function DeliveredDeliveries() {
                                   category: parentSale?.category || "Regular",
                                   orderDate: group.createdAt ? (typeof group.createdAt === 'string' ? group.createdAt.slice(0, 10) : format(new Date(group.createdAt), "yyyy-MM-dd")) : getLocalDateString(),
                                   notes: group.items.find(i => i.notes)?.notes || parentSale?.remarks || "",
+                                  originalChallanIds: group.items.map(i => i.id).filter(Boolean),
                                   items: group.items.map(i => ({
                                     id: i.id,
                                     salesId: i.salesId,

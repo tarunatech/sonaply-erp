@@ -1040,7 +1040,7 @@ async function reconcileAllProductStocks(productName, client = null)
 
 Located in `server/index.js` inside `/api/sales/bulk` (lines 2250–2385):
 
-```
+```x
                    [Customer Order: 50 Sheets]
                                 │
                  ┌──────────────┴──────────────┐

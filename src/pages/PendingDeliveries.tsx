@@ -134,6 +134,7 @@ export default function PendingDeliveries() {
           category: firstSale?.category || "Regular",
           notes: orderNotes,
           returnTo: "/pending-orders",
+          originalSalesIds: itemsToEdit.map((itemSale: Sale) => itemSale.id).filter(Boolean),
           items: itemsToEdit.map((itemSale: Sale) => {
             const si = group.salesItems.find((x: any) => x.sale?.id === itemSale.id);
             const itemChallan =
@@ -393,8 +394,18 @@ export default function PendingDeliveries() {
     }
   };
 
+  const sortedSales = useMemo(() => {
+    return [...sales].sort((a, b) => {
+      const dateA = a.updatedAt || a.createdAt || a.orderDate || "";
+      const dateB = b.updatedAt || b.createdAt || b.orderDate || "";
+      const dateCompare = dateB.localeCompare(dateA);
+      if (dateCompare !== 0) return dateCompare;
+      return (b.orderNo || '').localeCompare(a.orderNo || '', undefined, { numeric: true, sensitivity: "base" });
+    });
+  }, [sales]);
+
   const filteredSales = useMemo(() => {
-    let base = sales;
+    let base = sortedSales;
     if (selectedEstDate) {
       base = base.filter(s => s.estimatedDeliveryDate === selectedEstDate);
     }
@@ -410,14 +421,8 @@ export default function PendingDeliveries() {
         );
       });
     }
-    return base.sort((a, b) => {
-      const dateA = a.updatedAt || a.createdAt || a.orderDate || "";
-      const dateB = b.updatedAt || b.createdAt || b.orderDate || "";
-      const dateCompare = dateB.localeCompare(dateA);
-      if (dateCompare !== 0) return dateCompare;
-      return (b.orderNo || '').localeCompare(a.orderNo || '', undefined, { numeric: true, sensitivity: "base" });
-    });
-  }, [sales, filter, selectedEstDate, challans]);
+    return base;
+  }, [sortedSales, filter, selectedEstDate, challans]);
 
   const currentProductBatches = useMemo(() => currentSale ? batches.filter(b => b.productName === currentSale.product) : [], [currentSale, batches]);
 
@@ -428,7 +433,8 @@ export default function PendingDeliveries() {
     return Array.from(list);
   }, [currentSale, currentProductBatches]);
 
-  const groupedPendingDeliveries = useMemo(() => {
+  // Group ALL pending sales first so filtering by product never hides sibling order lines.
+  const allGroupedPendingDeliveries = useMemo(() => {
     const groups: Record<string, {
       groupKey: string;
       orderNo: string;
@@ -446,7 +452,7 @@ export default function PendingDeliveries() {
       }[];
     }> = {};
 
-    filteredSales.forEach(s => {
+    sortedSales.forEach(s => {
       const pendingChallan = getPendingChallanForSale(s.id);
       // Group by pending draft challan number first, then orderNo, then unique fallback
       const groupKey = (pendingChallan && pendingChallan.challanNo) || s.orderNo || `ORDER-${s.id}`;
@@ -495,7 +501,34 @@ export default function PendingDeliveries() {
     });
 
     return Object.values(groups);
-  }, [filteredSales, challans, batches]);
+  }, [sortedSales, challans, batches]);
+
+  const groupedPendingDeliveries = useMemo(() => {
+    let list = allGroupedPendingDeliveries;
+    if (selectedEstDate) {
+      list = list.filter((g) =>
+        g.salesItems.some((si) => si.sale.estimatedDeliveryDate === selectedEstDate),
+      );
+    }
+    if (filter && filter.trim()) {
+      const f = filter.toLowerCase().trim();
+      list = list.filter((g) => {
+        if (
+          (g.customer || "").toLowerCase().includes(f) ||
+          (g.orderNo || "").toLowerCase().includes(f) ||
+          (g.challanNo || "").toLowerCase().includes(f)
+        ) {
+          return true;
+        }
+        return g.salesItems.some(
+          (si) =>
+            (si.sale.product || "").toLowerCase().includes(f) ||
+            (si.pendingChallan?.challanNo || "").toLowerCase().includes(f),
+        );
+      });
+    }
+    return list;
+  }, [allGroupedPendingDeliveries, filter, selectedEstDate]);
 
   useEffect(() => {
     setPage(1);

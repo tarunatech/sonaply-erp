@@ -379,6 +379,8 @@ export default function ChallanPage() {
           category: firstSale?.category || "Regular",
           notes: orderNotes,
           returnTo: "/challans",
+          originalChallanIds: group.items.map((item: Challan) => item.id).filter(Boolean),
+          originalSalesIds: group.items.map((item: Challan) => item.salesId).filter(Boolean),
           items: group.items.map((item: Challan) => {
             const itemSale = sales.find((s) => s.id === item.salesId);
             const totalOrderQty = itemSale ? itemSale.orderedQty : item.quantity;

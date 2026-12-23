@@ -77,6 +77,8 @@ const PRICE_CATEGORIES = ['Regular', 'Premium', 'Only Cash'];
 interface SaleItem {
   id?: string;
   salesId?: string;
+  mergedIds?: string[];
+  mergedSalesIds?: string[];
   productName: string;
   quantity: number;
   stockCategory: 'Available' | 'Display' | 'Damage';
@@ -101,6 +103,10 @@ export default function SalesPage() {
   const [isEditingOrder, setIsEditingOrder] = useState(false);
   const [editingOrderNumber, setEditingOrderNumber] = useState<string | null>(null);
   const [editingOrderStatus, setEditingOrderStatus] = useState<string | null>(null);
+  const [originalOrderSalesIds, setOriginalOrderSalesIds] = useState<string[]>([]);
+  const [removedOrderSalesIds, setRemovedOrderSalesIds] = useState<string[]>([]);
+  const [originalChallanIds, setOriginalChallanIds] = useState<string[]>([]);
+  const [removedChallanIds, setRemovedChallanIds] = useState<string[]>([]);
   const [isEditingDeliveredOrder, setIsEditingDeliveredOrder] = useState(false);
   const [isEditingHold, setIsEditingHold] = useState(false);
   const [editingHoldId, setEditingHoldId] = useState<string | null>(null);
@@ -116,7 +122,11 @@ export default function SalesPage() {
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState<number | null>(null);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState<number>(-1);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [salesLoaded, setSalesLoaded] = useState(false);
   const [challans, setChallans] = useState<Challan[]>([]);
+  const [challansLoaded, setChallansLoaded] = useState(false);
+  const [salesLoadError, setSalesLoadError] = useState<string | null>(null);
+  const initializedNavEditKeyRef = useRef<string | null>(null);
   const [allBatches, setAllBatches] = useState<StockBatch[]>([]);
   const [recentUpdatedProductIds, setRecentUpdatedProductIds] = useState<Set<string>>(new Set());
   const [recentUpdatedProductNames, setRecentUpdatedProductNames] = useState<Set<string>>(new Set());
@@ -160,10 +170,37 @@ export default function SalesPage() {
 
   useEffect(() => scrollToSelected(clientContainerRef, selectedClientIndex), [selectedClientIndex]);
 
-  const refreshSales = useCallback(() => getSales().then(setSales), []);
-  const refreshBatches = useCallback(() => getBatches().then(setAllBatches), []);
-  const refreshClients = useCallback(() => getClients().then(setAllClients), []);
-  const refreshChallans = useCallback(() => getChallans().then(setChallans), []);
+  const refreshSales = useCallback(
+    () =>
+      getSales()
+        .then((rows) => {
+          setSales(rows);
+          setSalesLoaded(true);
+          setSalesLoadError(null);
+          return rows;
+        })
+        .catch((err) => {
+          setSalesLoadError(err?.message || "Failed to load sales orders");
+          return [] as Sale[];
+        }),
+    [],
+  );
+  const refreshBatches = useCallback(() => getBatches().then(setAllBatches).catch(() => [] as StockBatch[]), []);
+  const refreshClients = useCallback(() => getClients().then(setAllClients).catch(() => [] as Client[]), []);
+  const refreshChallans = useCallback(
+    () =>
+      getChallans()
+        .then((rows) => {
+          setChallans(rows);
+          setChallansLoaded(true);
+          return rows;
+        })
+        .catch((err) => {
+          setSalesLoadError((prev) => prev || err?.message || "Failed to load challans");
+          return [] as Challan[];
+        }),
+    [],
+  );
   const refreshRecentBatchUpdates = useCallback(() => {
     getRecentBatchUpdateProducts()
       .then((res) => {
@@ -183,8 +220,28 @@ export default function SalesPage() {
   }, [refreshRecentBatchUpdates]);
 
   useEffect(() => {
-    if (location.state?.editHold) {
-      const { editHold } = location.state;
+    const state = location.state as any;
+    if (!state) {
+      initializedNavEditKeyRef.current = null;
+      return;
+    }
+
+    const navKey = state.editHold
+      ? `hold:${state.editHold.id}`
+      : state.editDeliveredOrder
+        ? `delivered:${state.editDeliveredOrder.challanNumber}`
+        : state.editOrder
+          ? `order:${state.editOrder.orderNo}`
+          : state.editChallan
+            ? `challan:${state.editChallan.challanNumber}`
+            : null;
+
+    if (!navKey) return;
+    if (initializedNavEditKeyRef.current === navKey) return;
+
+    if (state.editHold) {
+      const { editHold } = state;
+      initializedNavEditKeyRef.current = navKey;
       setIsEditingHold(true);
       setIsEditingOrder(false);
       setEditingOrderNumber(null);
@@ -229,8 +286,21 @@ export default function SalesPage() {
       return;
     }
 
-    if (location.state?.editDeliveredOrder) {
-      const { editDeliveredOrder } = location.state;
+    if (state.editDeliveredOrder) {
+      if (salesLoadError) {
+        initializedNavEditKeyRef.current = navKey;
+        toast({
+          title: "Failed to load delivered order data",
+          description: salesLoadError,
+          variant: "destructive",
+        });
+        window.history.replaceState({}, document.title);
+        return;
+      }
+      if (!salesLoaded || !challansLoaded) return;
+
+      const { editDeliveredOrder } = state;
+      initializedNavEditKeyRef.current = navKey;
       setIsEditingDeliveredOrder(true);
       setIsEditingOrder(false);
       setEditingOrderNumber(null);
@@ -241,20 +311,59 @@ export default function SalesPage() {
       setPriceCategory(editDeliveredOrder.category || 'Regular');
       setOrderDate(editDeliveredOrder.orderDate || getLocalDateString());
       setNarration(editDeliveredOrder.notes || '');
-      if (editDeliveredOrder.items && editDeliveredOrder.items.length > 0) {
-        setItems(
-          editDeliveredOrder.items.map((it: any) => ({
-            id: it.id,
-            salesId: it.salesId,
-            productName: it.productName || it.product || '',
-            quantity: Number(it.quantity || 0),
-            stockCategory: it.stockCategory || 'Available',
-            batchNo: it.batchNo || '0',
+
+      const baseItems: SaleItem[] =
+        editDeliveredOrder.items && editDeliveredOrder.items.length > 0
+          ? editDeliveredOrder.items.map((it: any) => ({
+              id: it.id,
+              salesId: it.salesId,
+              productName: it.productName || it.product || '',
+              quantity: Number(it.quantity || 0),
+              stockCategory: it.stockCategory || 'Available',
+              batchNo: it.batchNo || '0',
+              isProductSelected: true,
+            }))
+          : [];
+      const siblingDelivered = editDeliveredOrder.challanNumber
+        ? challans.filter(
+            (c) =>
+              c.challanNo === editDeliveredOrder.challanNumber &&
+              !c.isCancelled &&
+              c.status === 'Delivered',
+          )
+        : [];
+      const mergedItems: SaleItem[] = [...baseItems];
+      for (const ch of siblingDelivered) {
+        if (!mergedItems.some((m) => m.id === ch.id)) {
+          mergedItems.push({
+            id: ch.id,
+            salesId: ch.salesId,
+            productName: ch.product,
+            quantity: Number(ch.quantity || 0),
+            stockCategory: (ch.stockCategory as SaleItem['stockCategory']) || 'Available',
+            batchNo: ch.batchNo || '0',
             isProductSelected: true,
-          }))
-        );
+          });
+        }
+      }
+
+      if (mergedItems.length > 0) {
+        setItems(mergedItems);
       }
       setEditingChallanNumber(editDeliveredOrder.challanNumber);
+      setOriginalChallanIds(
+        Array.from(
+          new Set(
+            [
+              ...(editDeliveredOrder.originalChallanIds || []),
+              ...mergedItems.map((it) => it.id),
+            ].filter(Boolean) as string[],
+          ),
+        ),
+      );
+      setRemovedChallanIds([]);
+      setOriginalOrderSalesIds([]);
+      setRemovedOrderSalesIds([]);
       setReturnTo(editDeliveredOrder.returnTo || '/delivered-orders');
       setActiveTab('new');
 
@@ -276,8 +385,21 @@ export default function SalesPage() {
       return;
     }
 
-    if (location.state?.editOrder) {
-      const { editOrder } = location.state;
+    if (state.editOrder) {
+      if (salesLoadError) {
+        initializedNavEditKeyRef.current = navKey;
+        toast({
+          title: "Failed to load complete order",
+          description: salesLoadError,
+          variant: "destructive",
+        });
+        window.history.replaceState({}, document.title);
+        return;
+      }
+      if (!salesLoaded) return;
+
+      const { editOrder } = state;
+      initializedNavEditKeyRef.current = navKey;
       setIsEditingOrder(true);
       setEditingOrderNumber(editOrder.orderNo);
       setEditingOrderStatus(editOrder.status || null);
@@ -290,9 +412,8 @@ export default function SalesPage() {
       setPriceCategory(editOrder.category || 'Regular');
       setOrderDate(editOrder.orderDate || getLocalDateString());
       setNarration(editOrder.notes || '');
-      if (editOrder.items && editOrder.items.length > 0) {
-        setItems(
-          editOrder.items.map((it: any) => ({
+      const initialItems: SaleItem[] = editOrder.items && editOrder.items.length > 0
+        ? editOrder.items.map((it: any) => ({
             id: it.id,
             salesId: it.salesId,
             productName: it.productName || it.product || '',
@@ -301,8 +422,40 @@ export default function SalesPage() {
             batchNo: it.batchNo || '',
             isProductSelected: true,
           }))
-        );
+        : [];
+      const siblingSales = editOrder.orderNo && sales.length > 0
+        ? sales.filter((s) => s.orderNo === editOrder.orderNo && s.status !== 'Cancelled')
+        : [];
+      const mergedItems: SaleItem[] = [...initialItems];
+      for (const s of siblingSales) {
+        if (!mergedItems.some((m) => m.salesId === s.id || m.id === s.id)) {
+          mergedItems.push({
+            id: s.id,
+            salesId: s.id,
+            productName: s.product,
+            quantity: Number(s.orderedQty || 0),
+            stockCategory: (s.stockCategory as SaleItem['stockCategory']) || 'Available',
+            batchNo: s.batchNo || '',
+            isProductSelected: true,
+          });
+        }
       }
+      if (mergedItems.length > 0) {
+        setItems(mergedItems);
+      }
+      setOriginalOrderSalesIds(
+        Array.from(
+          new Set(
+            [
+              ...(editOrder.originalSalesIds || []),
+              ...mergedItems.map((it) => it.salesId || it.id),
+            ].filter(Boolean) as string[],
+          ),
+        ),
+      );
+      setRemovedOrderSalesIds([]);
+      setOriginalChallanIds([]);
+      setRemovedChallanIds([]);
       setReturnTo(editOrder.returnTo || '/pending-orders');
       setActiveTab('new');
 
@@ -324,8 +477,21 @@ export default function SalesPage() {
       return;
     }
 
-    if (location.state?.editChallan) {
-      const { editChallan } = location.state;
+    if (state.editChallan) {
+      if (salesLoadError) {
+        initializedNavEditKeyRef.current = navKey;
+        toast({
+          title: "Failed to load complete challan",
+          description: salesLoadError,
+          variant: "destructive",
+        });
+        window.history.replaceState({}, document.title);
+        return;
+      }
+      if (!salesLoaded || !challansLoaded) return;
+
+      const { editChallan } = state;
+      initializedNavEditKeyRef.current = navKey;
       setIsEditingOrder(false);
       setEditingOrderNumber(null);
       setIsEditingDeliveredOrder(false);
@@ -336,9 +502,9 @@ export default function SalesPage() {
       setPriceCategory(editChallan.category || 'Regular');
       setOrderDate(editChallan.orderDate || getLocalDateString());
       setNarration(editChallan.notes || '');
-      if (editChallan.items && editChallan.items.length > 0) {
-        setItems(
-          editChallan.items.map((it: any) => ({
+
+      const baseItems: SaleItem[] = editChallan.items && editChallan.items.length > 0
+        ? editChallan.items.map((it: any) => ({
             id: it.id,
             salesId: it.salesId,
             productName: it.productName || it.product || '',
@@ -347,9 +513,53 @@ export default function SalesPage() {
             batchNo: it.batchNo || '',
             isProductSelected: true,
           }))
-        );
+        : [];
+      const siblingChallans = editChallan.challanNumber
+        ? challans.filter(
+            (c) => c.challanNo === editChallan.challanNumber && !c.isCancelled,
+          )
+        : [];
+      const mergedItems: SaleItem[] = [...baseItems];
+      for (const ch of siblingChallans) {
+        if (!mergedItems.some((m) => m.id === ch.id)) {
+          const itemSale = sales.find((s) => s.id === ch.salesId);
+          mergedItems.push({
+            id: ch.id,
+            salesId: ch.salesId,
+            productName: ch.product,
+            quantity: itemSale ? Number(itemSale.orderedQty || 0) : Number(ch.quantity || 0),
+            stockCategory: (ch.stockCategory as SaleItem['stockCategory']) || 'Available',
+            batchNo: ch.batchNo || '',
+            isProductSelected: true,
+          });
+        }
+      }
+      if (mergedItems.length > 0) {
+        setItems(mergedItems);
       }
       setEditingChallanNumber(editChallan.challanNumber);
+      setOriginalChallanIds(
+        Array.from(
+          new Set(
+            [
+              ...(editChallan.originalChallanIds || []),
+              ...mergedItems.map((it) => it.id),
+            ].filter(Boolean) as string[],
+          ),
+        ),
+      );
+      setRemovedChallanIds([]);
+      setOriginalOrderSalesIds(
+        Array.from(
+          new Set(
+            [
+              ...(editChallan.originalSalesIds || []),
+              ...mergedItems.map((it) => it.salesId),
+            ].filter(Boolean) as string[],
+          ),
+        ),
+      );
+      setRemovedOrderSalesIds([]);
       setReturnTo(editChallan.returnTo || '/challans');
       setActiveTab('new');
 
@@ -369,7 +579,7 @@ export default function SalesPage() {
         }
       }, 100);
     }
-  }, [location.state, allClients]);
+  }, [location.state, allClients, sales, salesLoaded, challans, challansLoaded, salesLoadError, toast]);
 
   useEffect(() => {
     if (clientName && !selectedClientId && allClients.length > 0) {
@@ -469,6 +679,69 @@ export default function SalesPage() {
     editingChallanNumber,
   ]);
 
+  // Group ALL sales by orderNo FIRST so product filters never hide sibling items from an order.
+  const allGroupedSales = useMemo(() => {
+    const groups: Record<string, Sale[]> = {};
+    sales.forEach(s => {
+      if (!groups[s.orderNo]) groups[s.orderNo] = [];
+      groups[s.orderNo].push(s);
+    });
+    return Object.entries(groups)
+      .map(([orderNo, groupItems]) => {
+        const sortedItems = [...groupItems].sort((a, b) =>
+          String(a.createdAt || "").localeCompare(String(b.createdAt || "")),
+        );
+        const totalDelivered = sortedItems.reduce((sum, i) => sum + (Number(i.deliveredQty) || 0), 0);
+        const totalPending = sortedItems.reduce((sum, i) => sum + (Number(i.pendingQty) || 0), 0);
+        const allCancelled = sortedItems.every(i => i.status === 'Cancelled');
+
+        let status = sortedItems[0].status;
+        if (allCancelled) {
+          status = 'Cancelled';
+        } else if (totalDelivered > 0 && totalPending === 0) {
+          status = 'Delivered';
+        } else if (totalDelivered > 0 && totalPending > 0) {
+          status = 'Partial';
+        } else if (sortedItems.some(i => i.status === 'Confirmed')) {
+          status = 'Confirmed';
+        } else if (sortedItems.some(i => i.status === 'Pending')) {
+          status = 'Pending';
+        }
+
+        return {
+          orderNo,
+          customer: sortedItems[0].customer,
+          clientPhone: sortedItems[0].clientPhone,
+          orderDate: sortedItems[0].orderDate,
+          status,
+          id: sortedItems[0].id,
+          items: sortedItems,
+        };
+      })
+      .sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
+  }, [sales]);
+
+  const groupedSales = useMemo(() => {
+    const f = productFilter.toLowerCase().trim();
+    if (!f) return allGroupedSales;
+    return allGroupedSales.filter((group) => {
+      if (
+        (group.customer || '').toLowerCase().includes(f) ||
+        (group.orderNo || '').toLowerCase().includes(f)
+      ) {
+        return true;
+      }
+      return group.items.some((s) => {
+        const prodCat = productCategoryMap.get((s.product || '').toLowerCase()) || '';
+        return (
+          (s.product || '').toLowerCase().includes(f) ||
+          (s.category || '').toLowerCase().includes(f) ||
+          prodCat.toLowerCase().includes(f)
+        );
+      });
+    });
+  }, [allGroupedSales, productFilter, productCategoryMap]);
+
   const filteredSales = useMemo(() => {
     const f = productFilter.toLowerCase().trim();
     if (!f) {
@@ -485,44 +758,6 @@ export default function SalesPage() {
       );
     }).sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
   }, [sales, productFilter, productCategoryMap]);
-
-  const groupedSales = useMemo(() => {
-    const groups: Record<string, Sale[]> = {};
-    filteredSales.forEach(s => {
-      if (!groups[s.orderNo]) groups[s.orderNo] = [];
-      groups[s.orderNo].push(s);
-    });
-    return Object.entries(groups)
-      .map(([orderNo, items]) => {
-        const totalDelivered = items.reduce((sum, i) => sum + (Number(i.deliveredQty) || 0), 0);
-        const totalPending = items.reduce((sum, i) => sum + (Number(i.pendingQty) || 0), 0);
-        const allCancelled = items.every(i => i.status === 'Cancelled');
-
-        let status = items[0].status;
-        if (allCancelled) {
-          status = 'Cancelled';
-        } else if (totalDelivered > 0 && totalPending === 0) {
-          status = 'Delivered';
-        } else if (totalDelivered > 0 && totalPending > 0) {
-          status = 'Partial';
-        } else if (items.some(i => i.status === 'Confirmed')) {
-          status = 'Confirmed';
-        } else if (items.some(i => i.status === 'Pending')) {
-          status = 'Pending';
-        }
-
-        return {
-          orderNo,
-          customer: items[0].customer,
-          clientPhone: items[0].clientPhone,
-          orderDate: items[0].orderDate,
-          status,
-          id: items[0].id,
-          items,
-        };
-      })
-      .sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
-  }, [filteredSales]);
 
   useEffect(() => {
     setHistoryPage(1);
@@ -578,6 +813,55 @@ export default function SalesPage() {
   }, [addItem]);
 
   const removeItem = (index: number) => {
+    const targetItem = items[index];
+    if (isEditingOrder || editingChallanNumber) {
+      if (items.length <= 1) {
+        toast({
+          title: "Cannot Remove Last Item",
+          description: "An order must retain at least one product item.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const matchingSale = sales.find(
+        (s) => s.id === (targetItem?.salesId || targetItem?.id),
+      );
+      if (matchingSale && Number(matchingSale.deliveredQty || 0) > 0) {
+        toast({
+          title: "Cannot Remove Delivered Product",
+          description: `"${targetItem?.productName || matchingSale.product}" already has delivered quantities and cannot be removed.`,
+          variant: "destructive",
+        });
+        return;
+      }
+
+      if (targetItem?.salesId || targetItem?.id) {
+        const label = targetItem.productName || "this product";
+        const ok = window.confirm(
+          `Remove "${label}" from ${editingOrderNumber || editingChallanNumber}?`,
+        );
+        if (!ok) return;
+
+        if (isEditingOrder && targetItem.salesId) {
+          setRemovedOrderSalesIds((prev) =>
+            prev.includes(targetItem.salesId!) ? prev : [...prev, targetItem.salesId!],
+          );
+        } else if (editingChallanNumber) {
+          if (targetItem.id) {
+            setRemovedChallanIds((prev) =>
+              prev.includes(targetItem.id!) ? prev : [...prev, targetItem.id!],
+            );
+          }
+          if (targetItem.salesId) {
+            setRemovedOrderSalesIds((prev) =>
+              prev.includes(targetItem.salesId!) ? prev : [...prev, targetItem.salesId!],
+            );
+          }
+        }
+      }
+    }
+
     if (items.length > 1) {
       setItems(items.filter((_, i) => i !== index));
       const targetIndex = Math.max(0, index - 1);
@@ -736,7 +1020,21 @@ export default function SalesPage() {
     }
   };
 
-  const mergeDuplicateSalesItems = <T extends { productName?: string; batchNo?: string; stockCategory?: string; quantity?: string | number; id?: string; salesId?: string; damageQty?: number }>(itemsList: T[]) => {
+  const mergeDuplicateSalesItems = <
+    T extends {
+      productName?: string;
+      batchNo?: string;
+      stockCategory?: string;
+      quantity?: string | number;
+      id?: string;
+      salesId?: string;
+      mergedIds?: string[];
+      mergedSalesIds?: string[];
+      damageQty?: number;
+    },
+  >(
+    itemsList: T[],
+  ) => {
     const map = new Map<string, T>();
     let hadDuplicates = false;
     for (const item of itemsList) {
@@ -744,15 +1042,56 @@ export default function SalesPage() {
       const batch = (item.batchNo || '0').trim().toLowerCase();
       const stockCat = (item.stockCategory || 'Available').trim().toLowerCase();
       const key = `${pName}||${batch}||${stockCat}`;
+      const incomingIds = Array.from(
+        new Set(
+          [
+            ...(item.id ? [String(item.id)] : []),
+            ...(Array.isArray(item.mergedIds) ? item.mergedIds.map(String) : []),
+          ].filter(Boolean),
+        ),
+      );
+      const incomingSalesIds = Array.from(
+        new Set(
+          [
+            ...(item.salesId ? [String(item.salesId)] : []),
+            ...(Array.isArray(item.mergedSalesIds) ? item.mergedSalesIds.map(String) : []),
+          ].filter(Boolean),
+        ),
+      );
+
       if (map.has(key)) {
         hadDuplicates = true;
         const existing = map.get(key)!;
         const totalQty = Number(existing.quantity || 0) + Number(item.quantity || 0);
         existing.quantity = totalQty.toString();
-        if (!existing.id && item.id) existing.id = item.id;
-        if (!existing.salesId && item.salesId) existing.salesId = item.salesId;
+        const combinedIds = Array.from(
+          new Set(
+            [
+              ...(existing.id ? [String(existing.id)] : []),
+              ...(Array.isArray(existing.mergedIds) ? existing.mergedIds : []),
+              ...incomingIds,
+            ].filter(Boolean),
+          ),
+        );
+        const combinedSalesIds = Array.from(
+          new Set(
+            [
+              ...(existing.salesId ? [String(existing.salesId)] : []),
+              ...(Array.isArray(existing.mergedSalesIds) ? existing.mergedSalesIds : []),
+              ...incomingSalesIds,
+            ].filter(Boolean),
+          ),
+        );
+        existing.mergedIds = combinedIds;
+        existing.mergedSalesIds = combinedSalesIds;
+        if (!existing.id && combinedIds.length > 0) existing.id = combinedIds[0];
+        if (!existing.salesId && combinedSalesIds.length > 0) existing.salesId = combinedSalesIds[0];
       } else {
-        map.set(key, { ...item });
+        map.set(key, {
+          ...item,
+          mergedIds: incomingIds,
+          mergedSalesIds: incomingSalesIds,
+        });
       }
     }
     return { merged: Array.from(map.values()), hadDuplicates };
@@ -1009,6 +1348,10 @@ export default function SalesPage() {
       setEditingOrderNumber(null);
       setIsEditingOrder(false);
       setEditingOrderStatus(null);
+      setOriginalOrderSalesIds([]);
+      setRemovedOrderSalesIds([]);
+      setOriginalChallanIds([]);
+      setRemovedChallanIds([]);
       setEditingChallanNumber(null);
       setReturnTo(null);
 
@@ -1098,9 +1441,13 @@ export default function SalesPage() {
           clientName,
           clientPhone,
           date: orderDate,
+          originalSalesIds: originalOrderSalesIds,
+          removedSalesIds: removedOrderSalesIds,
           items: normalizedItems.map((item) => ({
             id: item.id,
             salesId: item.salesId,
+            mergedIds: item.mergedIds,
+            mergedSalesIds: item.mergedSalesIds,
             productName: item.productName,
             quantity: Number(item.quantity),
             batchNo: item.batchNo,
@@ -1114,8 +1461,12 @@ export default function SalesPage() {
           description: `Changes saved for order ${editingOrderNumber}.`,
         });
         window.dispatchEvent(new CustomEvent("erp-stock-updated"));
+        refreshSales();
+        refreshChallans();
+        refreshBatches();
 
         // Reset form
+        initializedNavEditKeyRef.current = null;
         setClientName("");
         setClientPhone("");
         setItems([{ ...defaultItem }]);
@@ -1124,6 +1475,10 @@ export default function SalesPage() {
         setEditingOrderNumber(null);
         setIsEditingOrder(false);
         setEditingOrderStatus(null);
+        setOriginalOrderSalesIds([]);
+        setRemovedOrderSalesIds([]);
+        setOriginalChallanIds([]);
+        setRemovedChallanIds([]);
 
         const dest = returnTo || "/pending-orders";
         setReturnTo(null);
@@ -1140,9 +1495,13 @@ export default function SalesPage() {
           clientName,
           clientPhone,
           date: orderDate,
+          originalChallanIds: originalChallanIds,
+          removedChallanIds: removedChallanIds,
           items: normalizedItems.map((item) => ({
             id: item.id,
             salesId: item.salesId,
+            mergedIds: item.mergedIds,
+            mergedSalesIds: item.mergedSalesIds,
             productName: item.productName,
             quantity: Number(item.quantity),
             batchNo: item.batchNo || "0",
@@ -1158,6 +1517,7 @@ export default function SalesPage() {
         window.dispatchEvent(new CustomEvent("erp-stock-updated"));
 
         // Reset form
+        initializedNavEditKeyRef.current = null;
         setClientName("");
         setClientPhone("");
         setItems([{ ...defaultItem }]);
@@ -1165,6 +1525,10 @@ export default function SalesPage() {
         setSelectedClientId(null);
         setEditingChallanNumber(null);
         setIsEditingDeliveredOrder(false);
+        setOriginalOrderSalesIds([]);
+        setRemovedOrderSalesIds([]);
+        setOriginalChallanIds([]);
+        setRemovedChallanIds([]);
 
         const dest = returnTo || "/delivered-orders";
         setReturnTo(null);
@@ -1177,9 +1541,15 @@ export default function SalesPage() {
         clientName,
         clientPhone,
         date: orderDate,
+        originalChallanIds: originalChallanIds,
+        removedChallanIds: removedChallanIds,
+        originalSalesIds: originalOrderSalesIds,
+        removedSalesIds: removedOrderSalesIds,
         items: normalizedItems.map((item) => ({
           id: item.id,
           salesId: item.salesId,
+          mergedIds: item.mergedIds,
+          mergedSalesIds: item.mergedSalesIds,
           productName: item.productName,
           quantity: Number(item.quantity),
           batchNo: item.batchNo,
@@ -1195,6 +1565,7 @@ export default function SalesPage() {
       window.dispatchEvent(new CustomEvent("erp-stock-updated"));
 
       // Reset form
+      initializedNavEditKeyRef.current = null;
       setClientName("");
       setClientPhone("");
       setItems([{ ...defaultItem }]);
@@ -1202,6 +1573,10 @@ export default function SalesPage() {
       setSelectedClientId(null);
       setEditingChallanNumber(null);
       setIsEditingDeliveredOrder(false);
+      setOriginalOrderSalesIds([]);
+      setRemovedOrderSalesIds([]);
+      setOriginalChallanIds([]);
+      setRemovedChallanIds([]);
 
       const dest = returnTo || "/challans";
       setReturnTo(null);
@@ -1228,6 +1603,10 @@ export default function SalesPage() {
     setIsEditingOrder(false);
     setEditingOrderNumber(null);
     setEditingOrderStatus(null);
+    setOriginalOrderSalesIds([]);
+    setRemovedOrderSalesIds([]);
+    setOriginalChallanIds([]);
+    setRemovedChallanIds([]);
     setIsEditingDeliveredOrder(false);
     setIsEditingHold(false);
     setEditingHoldId(null);
@@ -1239,6 +1618,14 @@ export default function SalesPage() {
   };
 
   const handleEditFromHistory = (group: any) => {
+    // Always load all active (non-cancelled) lines belonging to the parent Sales Order,
+    // regardless of any search filter active in the History table.
+    const fullOrderSales = sales.filter(
+      (s) => s.orderNo === group.orderNo && s.status !== "Cancelled",
+    );
+    const itemsToLoad =
+      fullOrderSales.length > 0 ? fullOrderSales : (group.items || []);
+
     setIsEditingOrder(true);
     setEditingOrderNumber(group.orderNo);
     setEditingOrderStatus(group.status || null);
@@ -1249,11 +1636,15 @@ export default function SalesPage() {
     setClientName(group.customer || "");
     setClientPhone(group.clientPhone || "");
     setOrderDate(group.orderDate || getLocalDateString());
-    const firstItem = group.items[0];
+    const firstItem = itemsToLoad[0];
     setPriceCategory(firstItem?.category || "Regular");
-    setNarration(group.items.find((i: any) => i.remarks)?.remarks || "");
+    setNarration(itemsToLoad.find((i: any) => i.remarks)?.remarks || "");
+    setOriginalOrderSalesIds(itemsToLoad.map((i: any) => i.id).filter(Boolean));
+    setRemovedOrderSalesIds([]);
+    setOriginalChallanIds([]);
+    setRemovedChallanIds([]);
     setItems(
-      group.items.map((i: any) => ({
+      itemsToLoad.map((i: any) => ({
         id: i.id,
         salesId: i.id,
         productName: i.product,

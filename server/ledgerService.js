@@ -183,6 +183,9 @@ async function getDailyExportLedger({
           SUM(CASE WHEN m.tx_date < $1::date THEN m.add_qty - m.sub_qty ELSE 0 END)::numeric AS opening_stock,
           SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.add_qty ELSE 0 END)::numeric AS period_additions,
           SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.sub_qty ELSE 0 END)::numeric AS period_subtractions,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source IN ('purchase', 'purchase_unresolved', 'batch') THEN m.add_qty ELSE 0 END)::numeric AS period_purchased,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source = 'sales_return' THEN m.add_qty ELSE 0 END)::numeric AS period_returns,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source = 'sale_cancel' THEN m.add_qty ELSE 0 END)::numeric AS period_cancel_restored,
           STRING_AGG(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.seq_token END, ' ' ORDER BY m.tx_date ASC) AS sequence,
           BOOL_OR(m.batch_id IS NULL) AS has_unresolved,
           (ARRAY_AGG(m.batch_no ORDER BY m.tx_date DESC NULLS LAST))[1] AS fallback_batch_no
@@ -202,6 +205,9 @@ async function getDailyExportLedger({
           COALESCE(a.opening_stock, 0)::numeric AS opening_stock,
           COALESCE(a.period_additions, 0)::numeric AS total_additions,
           COALESCE(a.period_subtractions, 0)::numeric AS total_subtractions,
+          COALESCE(a.period_purchased, 0)::numeric AS purchased_qty,
+          COALESCE(a.period_returns, 0)::numeric AS sales_return_qty,
+          COALESCE(a.period_cancel_restored, 0)::numeric AS cancel_restored_qty,
           (COALESCE(a.period_additions, 0) - COALESCE(a.period_subtractions, 0))::numeric AS net_change,
           (COALESCE(a.opening_stock, 0) + COALESCE(a.period_additions, 0) - COALESCE(a.period_subtractions, 0))::numeric AS closing_stock,
           COALESCE(bc.current_physical, 0)::numeric AS current_physical,
@@ -231,6 +237,9 @@ async function getDailyExportLedger({
           SUM(CASE WHEN m.tx_date < $1::date THEN m.add_qty - m.sub_qty ELSE 0 END)::numeric AS opening_stock,
           SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.add_qty ELSE 0 END)::numeric AS period_additions,
           SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.sub_qty ELSE 0 END)::numeric AS period_subtractions,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source IN ('purchase', 'purchase_unresolved', 'batch') THEN m.add_qty ELSE 0 END)::numeric AS period_purchased,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source = 'sales_return' THEN m.add_qty ELSE 0 END)::numeric AS period_returns,
+          SUM(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date AND m.source = 'sale_cancel' THEN m.add_qty ELSE 0 END)::numeric AS period_cancel_restored,
           STRING_AGG(CASE WHEN m.tx_date BETWEEN $1::date AND $2::date THEN m.seq_token END, ' ' ORDER BY m.tx_date ASC) AS sequence
         FROM movements m
         GROUP BY 1, 2
@@ -248,6 +257,9 @@ async function getDailyExportLedger({
           COALESCE(a.opening_stock, 0)::numeric AS opening_stock,
           COALESCE(a.period_additions, 0)::numeric AS total_additions,
           COALESCE(a.period_subtractions, 0)::numeric AS total_subtractions,
+          COALESCE(a.period_purchased, 0)::numeric AS purchased_qty,
+          COALESCE(a.period_returns, 0)::numeric AS sales_return_qty,
+          COALESCE(a.period_cancel_restored, 0)::numeric AS cancel_restored_qty,
           (COALESCE(a.period_additions, 0) - COALESCE(a.period_subtractions, 0))::numeric AS net_change,
           (COALESCE(a.opening_stock, 0) + COALESCE(a.period_additions, 0) - COALESCE(a.period_subtractions, 0))::numeric AS closing_stock,
           (COALESCE(b.available_qty, 0) + COALESCE(b.display_qty, 0) + COALESCE(b.damage_qty, 0))::numeric AS current_physical,
@@ -302,6 +314,11 @@ async function getDailyExportLedger({
       closingHoldAtEnd,
       totalAdditions,
       totalSubtractions,
+      purchasedQty: Number(r.purchased_qty || 0),
+      salesReturnQty: Number(r.sales_return_qty || 0),
+      cancelRestoredQty: Number(r.cancel_restored_qty || 0),
+      currentDisplay: isHistoricalEnd ? 0 : currentDisplay,
+      currentDamage: isHistoricalEnd ? 0 : currentDamage,
       netChange,
       expectedClosing: closingStock,
       isMismatch: false,
@@ -329,6 +346,7 @@ async function getLedgerTransactions({
   batchId = null,
   productId = null,
   productName = null,
+  unresolvedOnly = false,
   startDate,
   endDate,
 }) {
@@ -340,10 +358,14 @@ async function getLedgerTransactions({
     matchSql = `m.batch_id = $${params.length}::uuid`;
   } else if (productId) {
     params.push(productId);
-    matchSql = `m.product_id = $${params.length}::uuid`;
+    matchSql = unresolvedOnly
+      ? `m.product_id = $${params.length}::uuid AND m.batch_id IS NULL`
+      : `m.product_id = $${params.length}::uuid`;
   } else if (productName) {
     params.push(productName.trim().toLowerCase());
-    matchSql = `LOWER(TRIM(m.product_name)) = $${params.length}`;
+    matchSql = unresolvedOnly
+      ? `LOWER(TRIM(m.product_name)) = $${params.length} AND m.batch_id IS NULL`
+      : `LOWER(TRIM(m.product_name)) = $${params.length}`;
   } else {
     return [];
   }
@@ -418,7 +440,7 @@ async function getLedgerTransactions({
         'Addition'::text AS type,
         s.ordered_qty::numeric AS qty,
         ('Cancelled Sale Restored: ' || COALESCE(s.customer, 'Customer') || ' (Order: ' || COALESCE(s.order_no, 'N/A') || ', Batch: ' || COALESCE(NULLIF(TRIM(s.batch_no), ''), b.batch_number, '0') || ')') AS description,
-        'sale'::text AS source
+        'sale_cancel'::text AS source
       FROM sales s
       LEFT JOIN batches b ON b.id = s.batch_id
       WHERE s.status = 'Cancelled'
