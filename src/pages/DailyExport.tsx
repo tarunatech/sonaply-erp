@@ -77,6 +77,7 @@ interface LedgerTransaction {
     | "purchase"
     | "batch"
     | "sale"
+    | "sale_cancel"
     | "sales_return"
     | "challan_cancel"
     | "delivered_challan";
@@ -192,6 +193,7 @@ export interface ProductStockSnapshot {
   purchasedQty: number;
   soldQty: number;
   salesReturnQty: number;
+  cancelRestoredQty: number;
   openingStock: number;
   availableQty: number;
   holdQty: number;
@@ -672,6 +674,154 @@ export function computeClosingStockForBatchIndexed({
   };
 }
 
+export interface BackendLedgerRow {
+  productId?: string | null;
+  productName: string;
+  batchNo?: string;
+  category?: string;
+  openingStock?: number;
+  totalAdditions?: number;
+  totalSubtractions?: number;
+  purchasedQty?: number;
+  salesReturnQty?: number;
+  cancelRestoredQty?: number;
+  closingAvailableAtEnd?: number;
+  closingHoldAtEnd?: number;
+  currentDisplay?: number;
+  currentDamage?: number;
+  closingStockAtEnd?: number;
+  currentAvailable?: number;
+}
+
+export function mapBackendLedgerToSnapshots(
+  ledgerItems: BackendLedgerRow[],
+  index: ProductIndex,
+) {
+  const products: ProductStockSnapshot[] = [];
+
+  for (let i = 0; i < ledgerItems.length; i++) {
+    const item = ledgerItems[i];
+    const normName = (item.productName || "").toLowerCase().trim();
+    const productBatches = index.batchesByProduct.get(normName) || [];
+    const productPurchases = index.purchasesByProduct.get(normName) || [];
+
+    const batchNumbers = new Set<string>();
+    if (item.batchNo) batchNumbers.add(String(item.batchNo).trim());
+    for (let j = 0; j < productBatches.length; j++) {
+      if (productBatches[j].batchNumber) {
+        batchNumbers.add(String(productBatches[j].batchNumber).trim());
+      }
+    }
+    for (let j = 0; j < productPurchases.length; j++) {
+      if (productPurchases[j].batchNumber) {
+        batchNumbers.add(String(productPurchases[j].batchNumber).trim());
+      }
+    }
+
+    const supplier =
+      productBatches.find((b) => b.supplier)?.supplier ||
+      productPurchases.find((p) => p.supplierName)?.supplierName ||
+      "";
+    const description =
+      productBatches.find((b) => b.description)?.description ||
+      productPurchases.find((p) => p.description)?.description ||
+      "";
+    const isInactive =
+      productBatches.length > 0 &&
+      productBatches.every((b) => b.status === "Inactive");
+    const status = isInactive ? "Inactive" : "Active";
+
+    const openingStock = Number(item.openingStock || 0);
+    const salesReturnQty = Number(item.salesReturnQty || 0);
+    const cancelRestoredQty = Number(item.cancelRestoredQty || 0);
+    const purchasedQty = Number(
+      item.purchasedQty ??
+        Math.max(
+          0,
+          Number(item.totalAdditions || 0) - salesReturnQty - cancelRestoredQty,
+        ),
+    );
+    const soldQty = Number(item.totalSubtractions || 0);
+    const availableQty = Number(
+      item.closingAvailableAtEnd ?? item.closingStockAtEnd ?? 0,
+    );
+    const holdQty = Number(item.closingHoldAtEnd || 0);
+    const displayQty = Number(item.currentDisplay || 0);
+    const damageQty = Number(item.currentDamage || 0);
+    const totalStock = Number(item.closingStockAtEnd || 0);
+
+    const hasAnyActivity =
+      totalStock !== 0 ||
+      openingStock !== 0 ||
+      purchasedQty > 0 ||
+      soldQty > 0 ||
+      salesReturnQty > 0 ||
+      cancelRestoredQty > 0 ||
+      Number(item.currentAvailable || 0) !== 0 ||
+      productBatches.length > 0;
+
+    if (hasAnyActivity) {
+      products.push({
+        productName: item.productName,
+        category: item.category || "Standard",
+        supplier,
+        status,
+        purchasedQty,
+        soldQty,
+        salesReturnQty,
+        cancelRestoredQty,
+        openingStock,
+        availableQty,
+        holdQty,
+        displayQty,
+        damageQty,
+        totalStock,
+        batchNumbers,
+        description,
+        currentAvailableQty: Number(item.currentAvailable || 0),
+        currentTotalStock: Number(item.currentAvailable || 0) + holdQty,
+      });
+    }
+  }
+
+  products.sort((a, b) =>
+    a.productName.localeCompare(b.productName, undefined, {
+      numeric: true,
+      sensitivity: "base",
+    }),
+  );
+
+  const totals = products.reduce(
+    (acc, item) => {
+      acc.opening += item.openingStock;
+      acc.purchased += item.purchasedQty;
+      acc.sold += item.soldQty;
+      acc.returns += item.salesReturnQty;
+      acc.cancelRestored += item.cancelRestoredQty;
+      acc.available += item.availableQty;
+      acc.hold += item.holdQty;
+      acc.display += item.displayQty;
+      acc.damage += item.damageQty;
+      acc.totalStock += item.totalStock;
+      return acc;
+    },
+    {
+      opening: 0,
+      purchased: 0,
+      sold: 0,
+      returns: 0,
+      cancelRestored: 0,
+      available: 0,
+      hold: 0,
+      display: 0,
+      damage: 0,
+      totalStock: 0,
+    },
+  );
+
+  return { products, totals };
+}
+
 /**
  * Computes full category stock snapshots (Opening, Purchases, Sales, Returns, Closing Stock)
  * using pre-indexed lookup maps in O(products) time.
@@ -756,13 +906,18 @@ export function computeStockSnapshotsHelper({
     }
 
     let soldQty = 0;
+    let cancelRestoredQty = 0;
     const productSales = prodIndex.salesByProduct.get(normName) || [];
     for (let i = 0; i < productSales.length; i++) {
       const s = productSales[i];
-      if (s.status !== "Cancelled") {
-        const sDate = s.orderDate || s.estimatedDeliveryDate || s.createdAt;
-        if (isDateInRange(sDate, startDate, endDate)) {
-          soldQty += Number(s.orderedQty || 0);
+      const sDate = s.orderDate || s.estimatedDeliveryDate || s.createdAt;
+      if (isDateInRange(sDate, startDate, endDate)) {
+        soldQty += Number(s.orderedQty || 0);
+      }
+      if (s.status === "Cancelled") {
+        const cancelDate = s.updatedAt || sDate;
+        if (isDateInRange(cancelDate, startDate, endDate)) {
+          cancelRestoredQty += Number(s.orderedQty || 0);
         }
       }
     }
@@ -776,7 +931,12 @@ export function computeStockSnapshotsHelper({
       }
     }
 
-    const openingStock = stockSnap.closingTotalStock - purchasedQty - salesReturnQty + soldQty;
+    const openingStock =
+      stockSnap.closingTotalStock -
+      purchasedQty -
+      salesReturnQty -
+      cancelRestoredQty +
+      soldQty;
 
     const hasAnyActivity =
       stockSnap.closingTotalStock !== 0 ||
@@ -784,6 +944,7 @@ export function computeStockSnapshotsHelper({
       purchasedQty > 0 ||
       soldQty > 0 ||
       salesReturnQty > 0 ||
+      cancelRestoredQty > 0 ||
       stockSnap.currentTotalStock !== 0 ||
       productBatches.length > 0;
 
@@ -796,6 +957,7 @@ export function computeStockSnapshotsHelper({
         purchasedQty,
         soldQty,
         salesReturnQty,
+        cancelRestoredQty,
         openingStock,
         availableQty: stockSnap.closingAvailableQty,
         holdQty: stockSnap.closingHoldQty,
@@ -823,6 +985,7 @@ export function computeStockSnapshotsHelper({
       acc.purchased += item.purchasedQty;
       acc.sold += item.soldQty;
       acc.returns += item.salesReturnQty;
+      acc.cancelRestored += item.cancelRestoredQty;
       acc.available += item.availableQty;
       acc.hold += item.holdQty;
       acc.display += item.displayQty;
@@ -835,6 +998,7 @@ export function computeStockSnapshotsHelper({
       purchased: 0,
       sold: 0,
       returns: 0,
+      cancelRestored: 0,
       available: 0,
       hold: 0,
       display: 0,
@@ -906,6 +1070,7 @@ export default function DailyExport() {
   // View mode for Date Range Stock Ledger: "product" (default) or "product_batch"
   const [ledgerViewMode, setLedgerViewMode] = useState<"product" | "product_batch">("product");
   const [ledgerData, setLedgerData] = useState<LedgerItem[]>([]);
+  const [categoryLedgerItems, setCategoryLedgerItems] = useState<BackendLedgerRow[]>([]);
   const [modalTransactions, setModalTransactions] = useState<LedgerTransaction[]>([]);
   const [isLoadingModalTx, setIsLoadingModalTx] = useState(false);
 
@@ -915,6 +1080,7 @@ export default function DailyExport() {
     batchId?: string | null;
     productName: string;
     batchNo?: string;
+    unresolvedOnly?: boolean;
   } | null>(null);
 
   const loadBackendLedger = async (
@@ -934,6 +1100,24 @@ export default function DailyExport() {
     }
   };
 
+  const loadCategoryLedger = async (
+    start = categoryStartDate,
+    end = categoryEndDate,
+    category = selectedCategory,
+  ) => {
+    try {
+      const res = await getDailyExportLedger({
+        startDate: start,
+        endDate: end,
+        viewMode: "product",
+        category,
+      });
+      setCategoryLedgerItems(res.items || []);
+    } catch (e) {
+      console.error("Failed to load category stock ledger", e);
+    }
+  };
+
   const loadLedgerData = async () => {
     setIsLoading(true);
     try {
@@ -949,6 +1133,10 @@ export default function DailyExport() {
       setAllPurchases(p);
       setAllSalesReturns(r);
       setAllChallans(c);
+      await Promise.all([
+        loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode),
+        loadCategoryLedger(categoryStartDate, categoryEndDate, selectedCategory),
+      ]);
     } catch (e) {
       console.error("Failed to load export data", e);
     } finally {
@@ -961,6 +1149,7 @@ export default function DailyExport() {
     const handleStockUpdate = () => {
       loadLedgerData();
       loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode);
+      loadCategoryLedger(categoryStartDate, categoryEndDate, selectedCategory);
     };
     window.addEventListener("erp-stock-updated", handleStockUpdate);
     return () => window.removeEventListener("erp-stock-updated", handleStockUpdate);
@@ -969,6 +1158,10 @@ export default function DailyExport() {
   useEffect(() => {
     loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode);
   }, [appliedFromDate, appliedToDate, ledgerViewMode]);
+
+  useEffect(() => {
+    loadCategoryLedger(categoryStartDate, categoryEndDate, selectedCategory);
+  }, [categoryStartDate, categoryEndDate, selectedCategory]);
 
   useEffect(() => {
     if (!activeLedgerItem) {
@@ -981,6 +1174,7 @@ export default function DailyExport() {
       batchId: activeLedgerItem.batchId || undefined,
       productId: activeLedgerItem.productId || undefined,
       productName: activeLedgerItem.productName,
+      unresolvedOnly: activeLedgerItem.unresolvedOnly,
       startDate: appliedFromDate,
       endDate: appliedToDate,
     })
@@ -1139,16 +1333,16 @@ export default function DailyExport() {
         break;
       }
       case "stock": {
-        const snapshots = computeStockSnapshotsHelper({
-          allBatches,
-          allPurchases,
-          allSales,
-          allSalesReturns,
+        const ledgerRes = await getDailyExportLedger({
           startDate: d,
           endDate: d,
-          categoryFilter: selectedCategory,
-          index: productIndex,
+          viewMode: "product",
+          category: selectedCategory,
         });
+        const snapshots = mapBackendLedgerToSnapshots(
+          ledgerRes.items || [],
+          productIndex,
+        );
 
         if (!snapshots.products.length) {
           toast({
@@ -1169,6 +1363,7 @@ export default function DailyExport() {
           "Purchased Qty": p.purchasedQty,
           "Sold Qty": p.soldQty,
           "Sales Return Qty": p.salesReturnQty,
+          "Cancelled Restored Qty": p.cancelRestoredQty,
           "Closing Available Qty": p.availableQty,
           "Hold Qty": p.holdQty,
           "Display Qty": p.displayQty,
@@ -1214,24 +1409,11 @@ export default function DailyExport() {
     return Array.from(cats).sort((a, b) => a.localeCompare(b));
   }, [productIndex]);
 
-  // Comprehensive Category Report Data: Computes Opening, Sold, Purchased, Closing Available, Hold, Display, Damaged, Closing Total for each product
+  // Comprehensive Category Report Data: Powered by the same backend ledgerService calculation
+  // as the Daily Export screen so stock exports and screen totals never contradict.
   const categoryReportData = useMemo(() => {
-    return computeStockSnapshotsHelper({
-      allBatches,
-      allPurchases,
-      allSales,
-      allSalesReturns,
-      startDate: categoryStartDate,
-      endDate: categoryEndDate,
-      categoryFilter: selectedCategory,
-      index: productIndex,
-    });
-  }, [
-    productIndex,
-    selectedCategory,
-    categoryStartDate,
-    categoryEndDate,
-  ]);
+    return mapBackendLedgerToSnapshots(categoryLedgerItems, productIndex);
+  }, [categoryLedgerItems, productIndex]);
 
   const filteredCategoryProducts = useMemo(() => {
     if (!categorySearch.trim()) return categoryReportData.products;
@@ -1271,13 +1453,13 @@ export default function DailyExport() {
       `Period: ${periodLabel},Generated On: ${formatDateDDMMYYYY(getLocalDateString())},,,,,,,,,,`,
     );
     rows.push(
-      `SUMMARY TOTALS: Opening Stock: ${totals.opening},Total Purchased: ${totals.purchased},Total Sold: ${totals.sold},Closing Available Stock: ${totals.available},Hold Qty: ${totals.hold},Display Qty: ${totals.display},Damage Qty: ${totals.damage},Total Closing Stock: ${totals.totalStock},,,,,`,
+      `SUMMARY TOTALS: Opening Stock: ${totals.opening},Total Purchased: ${totals.purchased},Total Sales Returns: ${totals.returns},Total Cancelled Restored: ${totals.cancelRestored},Total Sold: ${totals.sold},Closing Available Stock: ${totals.available},Hold Qty: ${totals.hold},Display Qty: ${totals.display},Damage Qty: ${totals.damage},Total Closing Stock: ${totals.totalStock},,,,`,
     );
     rows.push(``);
 
     // CSV Headers
     rows.push(
-      `Product Name,Category,Opening Stock,Purchased Qty (Period),Sold Qty (Period),Closing Available Qty,Hold Qty,Display Qty,Damage Qty,Total Closing Stock,Status,Supplier,Batches,Description`,
+      `Product Name,Category,Opening Stock,Purchased Qty (Period),Sales Return Qty (Period),Cancelled Restored Qty (Period),Sold Qty (Period),Closing Available Qty,Hold Qty,Display Qty,Damage Qty,Total Closing Stock,Status,Supplier,Batches,Description`,
     );
 
     // Data rows
@@ -1291,14 +1473,14 @@ export default function DailyExport() {
       const desc = (p.description || "").replace(/"/g, '""');
 
       rows.push(
-        `"${cleanName}","${cleanCat}","${p.openingStock}","${p.purchasedQty}","${p.soldQty}","${p.availableQty}","${p.holdQty}","${p.displayQty}","${p.damageQty}","${p.totalStock}","${p.status}","${cleanSupplier}","${batchList}","${desc}"`,
+        `"${cleanName}","${cleanCat}","${p.openingStock}","${p.purchasedQty}","${p.salesReturnQty}","${p.cancelRestoredQty}","${p.soldQty}","${p.availableQty}","${p.holdQty}","${p.displayQty}","${p.damageQty}","${p.totalStock}","${p.status}","${cleanSupplier}","${batchList}","${desc}"`,
       );
     });
 
     // Summary Footer Row
     rows.push(``);
     rows.push(
-      `"TOTALS","${catLabel}","${totals.opening}","${totals.purchased}","${totals.sold}","${totals.available}","${totals.hold}","${totals.display}","${totals.damage}","${totals.totalStock}","","","",""`,
+      `"TOTALS","${catLabel}","${totals.opening}","${totals.purchased}","${totals.returns}","${totals.cancelRestored}","${totals.sold}","${totals.available}","${totals.hold}","${totals.display}","${totals.damage}","${totals.totalStock}","","","",""`,
     );
 
     const csvContent = rows.join("\n");
@@ -1817,6 +1999,14 @@ export default function DailyExport() {
                   {categoryReportData.totals.purchased.toLocaleString()}
                 </div>
               </div>
+              <div className="p-2.5 rounded-lg bg-white border border-teal-100 shadow-2xs">
+                <div className="text-[11px] font-medium text-teal-600">
+                  Cancelled Restored
+                </div>
+                <div className="text-lg font-bold text-teal-900 font-mono">
+                  {categoryReportData.totals.cancelRestored.toLocaleString()}
+                </div>
+              </div>
               <div className="p-2.5 rounded-lg bg-white border border-blue-100 shadow-2xs">
                 <div className="text-[11px] font-medium text-blue-600">
                   Total Sold
@@ -1886,6 +2076,9 @@ export default function DailyExport() {
                         <TableHead className="text-right">
                           Purchased (+)
                         </TableHead>
+                        <TableHead className="text-right">
+                          Cancelled (+)
+                        </TableHead>
                         <TableHead className="text-right">Sold (-)</TableHead>
                         <TableHead className="text-right font-bold text-emerald-700">
                           Closing Available
@@ -1902,7 +2095,7 @@ export default function DailyExport() {
                       {filteredCategoryProducts.length === 0 ? (
                         <TableRow>
                           <TableCell
-                            colSpan={10}
+                            colSpan={11}
                             className="text-center text-muted-foreground py-6"
                           >
                             No products found in this category.
@@ -1925,6 +2118,9 @@ export default function DailyExport() {
                             </TableCell>
                             <TableCell className="text-right font-mono text-purple-700">
                               {p.purchasedQty > 0 ? `+${p.purchasedQty}` : "-"}
+                            </TableCell>
+                            <TableCell className="text-right font-mono text-teal-700">
+                              {p.cancelRestoredQty > 0 ? `+${p.cancelRestoredQty}` : "-"}
                             </TableCell>
                             <TableCell className="text-right font-mono text-blue-700">
                               {p.soldQty > 0 ? `-${p.soldQty}` : "-"}
@@ -2256,6 +2452,9 @@ export default function DailyExport() {
                                 batchId: item.batchId,
                                 productName: item.productName,
                                 batchNo: item.batchNo,
+                                unresolvedOnly:
+                                  ledgerViewMode === "product_batch" &&
+                                  !item.batchId,
                               })
                             }
                           >

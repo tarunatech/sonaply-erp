@@ -143,6 +143,8 @@ export interface Challan {
 export interface ChallanGroupItem {
   id?: string | number;
   salesId?: string | number;
+  mergedIds?: string[];
+  mergedSalesIds?: string[];
   productName?: string;
   product?: string;
   quantity: number;
@@ -160,6 +162,10 @@ export interface ChallanGroupUpdate {
   clientPhone?: string;
   client_phone?: string;
   date?: string;
+  originalSalesIds?: string[];
+  removedSalesIds?: string[];
+  originalChallanIds?: string[];
+  removedChallanIds?: string[];
   items: ChallanGroupItem[];
 }
 export interface User {
@@ -813,6 +819,8 @@ export const updateOrderGroup = (
       customer: payload.customer || payload.clientName,
       client_phone: payload.client_phone || payload.clientPhone,
       date: payload.date,
+      ...(payload.originalSalesIds !== undefined ? { originalSalesIds: payload.originalSalesIds } : {}),
+      ...(payload.removedSalesIds !== undefined ? { removedSalesIds: payload.removedSalesIds } : {}),
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
@@ -835,6 +843,10 @@ export const updateChallanGroup = (
       customer: payload.customer || payload.clientName,
       client_phone: payload.client_phone || payload.clientPhone,
       date: payload.date,
+      ...(payload.originalSalesIds !== undefined ? { originalSalesIds: payload.originalSalesIds } : {}),
+      ...(payload.removedSalesIds !== undefined ? { removedSalesIds: payload.removedSalesIds } : {}),
+      ...(payload.originalChallanIds !== undefined ? { originalChallanIds: payload.originalChallanIds } : {}),
+      ...(payload.removedChallanIds !== undefined ? { removedChallanIds: payload.removedChallanIds } : {}),
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
@@ -857,6 +869,10 @@ export const updateDeliveredOrderGroup = (
       customer: payload.customer || payload.clientName,
       client_phone: payload.client_phone || payload.clientPhone,
       date: payload.date,
+      ...(payload.originalChallanIds !== undefined ? { originalChallanIds: payload.originalChallanIds } : {}),
+      ...(payload.removedChallanIds !== undefined ? { removedChallanIds: payload.removedChallanIds } : {}),
+      ...(payload.originalSalesIds !== undefined ? { originalSalesIds: payload.originalSalesIds } : {}),
+      ...(payload.removedSalesIds !== undefined ? { removedSalesIds: payload.removedSalesIds } : {}),
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
@@ -1058,6 +1074,7 @@ export const getDailyExportLedgerTransactions = (params: {
   batchId?: string | null;
   productId?: string | null;
   productName?: string;
+  unresolvedOnly?: boolean;
   startDate: string;
   endDate: string;
 }) => {
@@ -1067,6 +1084,7 @@ export const getDailyExportLedgerTransactions = (params: {
   if (params.batchId) qs.set("batchId", params.batchId);
   if (params.productId) qs.set("productId", params.productId);
   if (params.productName) qs.set("productName", params.productName);
+  if (params.unresolvedOnly) qs.set("unresolvedOnly", "true");
   return request<any[]>(`/daily-export/ledger/transactions?${qs.toString()}`);
 };
 

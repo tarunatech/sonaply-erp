@@ -1262,6 +1262,9 @@ app.post("/api/batches", async (req, res) => {
 
     res.json(createdBatch);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -1415,20 +1418,36 @@ app.put("/api/batches/:id", async (req, res) => {
       }
 
       if (fields.status) {
-        if (updatedBatch?.product_id) {
+        const targetProductId = updatedBatch?.product_id || null;
+        const targetProductName = updatedBatch?.product_name || "";
+
+        // Keep products.status Active while at least one batch remains active;
+        // only mark the product Inactive when all of its batches are Inactive.
+        const activeBatchRes = await client.query(
+          `SELECT EXISTS (
+             SELECT 1
+             FROM batches
+             WHERE (
+               ($1::uuid IS NOT NULL AND product_id = $1::uuid)
+               OR ($1::uuid IS NULL AND LOWER(TRIM(product_name)) = LOWER(TRIM($2)))
+             )
+               AND (status IS NULL OR LOWER(status) != 'inactive')
+           ) AS has_active`,
+          [targetProductId, targetProductName],
+        );
+        const derivedProductStatus = activeBatchRes.rows[0]?.has_active
+          ? "Active"
+          : "Inactive";
+
+        if (targetProductId) {
           await client.query("UPDATE products SET status = $1 WHERE id = $2", [
-            fields.status,
-            updatedBatch.product_id,
+            derivedProductStatus,
+            targetProductId,
           ]);
-        }
-        if (updatedBatch?.product_name) {
+        } else if (targetProductName) {
           await client.query(
             "UPDATE products SET status = $1 WHERE LOWER(TRIM(name)) = LOWER(TRIM($2))",
-            [fields.status, updatedBatch.product_name],
-          );
-          await client.query(
-            "UPDATE batches SET status = $1 WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($2))",
-            [fields.status, updatedBatch.product_name],
+            [derivedProductStatus, targetProductName],
           );
         }
       }
@@ -1479,6 +1498,9 @@ app.put("/api/batches/:id", async (req, res) => {
 
     res.json(updatedBatch);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -1700,6 +1722,9 @@ app.post("/api/purchases", async (req, res) => {
 
     res.json(createdPurchase);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -1871,6 +1896,9 @@ app.put("/api/purchases/:id", async (req, res) => {
     });
     res.json(txResult.row);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -1931,6 +1959,9 @@ app.delete("/api/purchases/:id", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -2610,6 +2641,13 @@ function normalizeOrderItems(items, orderCategory = "Regular") {
       item.notes !== undefined ? item.notes : item.remarks || ""
     ).trim();
 
+    const incomingMergedSalesIds = Array.isArray(item.mergedSalesIds)
+      ? item.mergedSalesIds.map((v) => String(v)).filter(Boolean)
+      : [];
+    const incomingMergedIds = Array.isArray(item.mergedIds)
+      ? item.mergedIds.map((v) => String(v)).filter(Boolean)
+      : [];
+
     // Inventory identity key: product (case-insensitive) + batch (case-insensitive) + stockCategory + category
     const identityKey = [
       productName.toLowerCase(),
@@ -2641,6 +2679,26 @@ function normalizeOrderItems(items, orderCategory = "Regular") {
       // Merge quantities
       existing.quantity += q;
       existing.ordered_qty += q;
+      if (!existing.mergedSalesIds) existing.mergedSalesIds = [];
+      for (const sId of [
+        existing.salesId ? String(existing.salesId) : null,
+        item.salesId ? String(item.salesId) : null,
+        ...incomingMergedSalesIds,
+      ]) {
+        if (sId && !existing.mergedSalesIds.includes(sId)) {
+          existing.mergedSalesIds.push(sId);
+        }
+      }
+      if (!existing.mergedIds) existing.mergedIds = [];
+      for (const cId of [
+        existing.id ? String(existing.id) : null,
+        item.id ? String(item.id) : null,
+        ...incomingMergedIds,
+      ]) {
+        if (cId && !existing.mergedIds.includes(cId)) {
+          existing.mergedIds.push(cId);
+        }
+      }
       if (!existing.salesId && item.salesId) existing.salesId = item.salesId;
       if (!existing.id && item.id) existing.id = item.id;
       if (stockCategory === "Damage") {
@@ -2660,9 +2718,27 @@ function normalizeOrderItems(items, orderCategory = "Regular") {
         }
       }
     } else {
+      const initialMergedSalesIds = Array.from(
+        new Set(
+          [
+            ...(item.salesId ? [String(item.salesId)] : []),
+            ...incomingMergedSalesIds,
+          ].filter(Boolean),
+        ),
+      );
+      const initialMergedIds = Array.from(
+        new Set(
+          [
+            ...(item.id ? [String(item.id)] : []),
+            ...incomingMergedIds,
+          ].filter(Boolean),
+        ),
+      );
       mergedMap.set(identityKey, {
-        id: item.id,
-        salesId: item.salesId,
+        id: item.id || initialMergedIds[0],
+        salesId: item.salesId || initialMergedSalesIds[0],
+        mergedIds: initialMergedIds,
+        mergedSalesIds: initialMergedSalesIds,
         productName,
         product: productName,
         quantity: q,
@@ -3874,6 +3950,9 @@ app.put("/api/sales/:id/confirm", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -3957,6 +4036,9 @@ app.put("/api/sales/:id/deliver", async (req, res) => {
 
     res.json({ success: true, status: result.status });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4035,6 +4117,9 @@ app.post("/api/sales-returns", async (req, res) => {
 
     res.json(createdReturn);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4143,6 +4228,9 @@ app.put("/api/sales-returns/:id", async (req, res) => {
 
     res.json(updatedReturn.updated);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4190,6 +4278,9 @@ app.delete("/api/sales-returns/:id", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4338,6 +4429,9 @@ app.post("/api/challans", async (req, res) => {
 
     res.json(createdChallan);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4429,6 +4523,9 @@ app.put("/api/challans/deliver/:id", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -4651,21 +4748,235 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
     deliveredMap.set(s.id, actualDelivered);
   }
 
-  // Validate quantities and product changes
-  for (const item of normalizedItems) {
+  const normBatchToken = (b) =>
+    b !== undefined && b !== null && String(b).trim() !== ""
+      ? String(b).trim().toLowerCase()
+      : "0";
+
+  const rawOriginalSalesIds = Array.isArray(body.originalSalesIds)
+    ? body.originalSalesIds.map((v) => String(v)).filter(Boolean)
+    : [];
+  const rawRemovedSalesIds = Array.isArray(body.removedSalesIds)
+    ? body.removedSalesIds.map((v) => String(v)).filter(Boolean)
+    : [];
+
+  const hasOriginalSalesIds = Array.isArray(body.originalSalesIds);
+  const originalSalesIdSet = new Set(rawOriginalSalesIds);
+  const removedSalesIdSet = new Set(rawRemovedSalesIds);
+
+  if (hasOriginalSalesIds && rawOriginalSalesIds.length !== originalSalesIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs detected in originalSalesIds for order ${parentOrderNo}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+  if (rawRemovedSalesIds.length !== removedSalesIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs detected in removedSalesIds for order ${parentOrderNo}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // Match each incoming item to an existing sale strictly by ID first,
+  // then by verified (product, normalized batch) identity (never by product name alone).
+  const matchedSaleByItemIndex = new Map();
+  const extraMergedSalesByItemIndex = new Map();
+  const matchedSaleIds = new Set();
+  const keptSalesIds = new Set();
+
+  for (let idx = 0; idx < normalizedItems.length; idx++) {
+    const item = normalizedItems[idx];
     const prodName = (item.productName || item.product || "").trim();
+    const rawBatch = item.batchNo !== undefined ? item.batchNo : item.batch_no;
+    const targetBatchNorm = normBatchToken(rawBatch);
+
     let matchedSale = null;
     if (item.salesId) {
-      matchedSale = existingSales.find((s) => s.id === item.salesId);
+      matchedSale = existingSales.find((s) => s.id === item.salesId) || null;
+      if (!matchedSale) {
+        const err = new Error(
+          `Order line reference (${item.salesId}) is stale or does not belong to order ${parentOrderNo}. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
     } else if (item.id) {
-      matchedSale = existingSales.find((s) => s.id === item.id);
+      matchedSale = existingSales.find((s) => s.id === item.id) || null;
+      if (!matchedSale) {
+        const linkedCh = allLinkedChallans.find((c) => c.id === item.id);
+        if (linkedCh && linkedCh.sales_id) {
+          matchedSale =
+            existingSales.find((s) => s.id === linkedCh.sales_id) || null;
+        }
+      }
+      if (!matchedSale) {
+        const err = new Error(
+          `Order line reference (${item.id}) is stale or does not belong to order ${parentOrderNo}. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    } else {
+      const targetStockCat = (
+        item.stockCategory ||
+        item.stock_category ||
+        "Available"
+      )
+        .trim()
+        .toLowerCase();
+      matchedSale =
+        existingSales.find(
+          (s) =>
+            !keptSalesIds.has(s.id) &&
+            (s.product || "").trim().toLowerCase() === prodName.toLowerCase() &&
+            normBatchToken(s.batch_no) === targetBatchNorm &&
+            (s.stock_category || "Available").trim().toLowerCase() ===
+              targetStockCat,
+        ) || null;
     }
-    if (!matchedSale) {
-      matchedSale = existingSales.find(
-        (s) =>
-          (s.product || "").trim().toLowerCase() === prodName.toLowerCase(),
+
+    if (matchedSale) {
+      if (matchedSaleIds.has(matchedSale.id)) {
+        const err = new Error(
+          `Duplicate reference to order line "${matchedSale.product}" (Batch: ${matchedSale.batch_no || "0"}).`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      matchedSaleByItemIndex.set(idx, matchedSale);
+      matchedSaleIds.add(matchedSale.id);
+      keptSalesIds.add(matchedSale.id);
+    }
+
+    if (Array.isArray(item.mergedSalesIds)) {
+      const extras = [];
+      for (const rawMId of item.mergedSalesIds) {
+        const mId = rawMId ? String(rawMId) : "";
+        if (!mId) continue;
+        const mSale = existingSales.find((s) => String(s.id) === mId) || null;
+        if (!mSale) {
+          const err = new Error(
+            `Merged order line reference (${mId}) is stale or does not belong to order ${parentOrderNo}. Please refresh and try again.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        if (matchedSale && String(mSale.id) === String(matchedSale.id)) {
+          continue;
+        }
+        if (keptSalesIds.has(String(mSale.id))) {
+          const err = new Error(
+            `Duplicate merged order line reference (${mId}) on order ${parentOrderNo}.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        const mDelivered = deliveredMap.get(mSale.id) || 0;
+        const mHasDeliveredCh = allLinkedChallans.some(
+          (c) =>
+            c.sales_id === mSale.id &&
+            c.status === "Delivered" &&
+            !c.is_cancelled,
+        );
+        if (mDelivered > 0 || mHasDeliveredCh) {
+          const err = new Error(
+            `Cannot merge duplicate line for "${mSale.product}" (Batch: ${mSale.batch_no || "0"}) because line ${mSale.id} already has delivered quantities.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        matchedSaleIds.add(mSale.id);
+        keptSalesIds.add(String(mSale.id));
+        extras.push(mSale);
+      }
+      if (extras.length > 0) {
+        extraMergedSalesByItemIndex.set(idx, extras);
+      }
+    }
+  }
+
+  const isPChallanScoped =
+    typeof orderIdentifier === "string" &&
+    orderIdentifier.startsWith("P-");
+
+  const scopedExistingSales = isPChallanScoped
+    ? existingSales.filter((s) =>
+        allLinkedChallans.some(
+          (c) =>
+            c.sales_id === s.id &&
+            c.challan_no === orderIdentifier &&
+            !c.is_cancelled,
+        ),
+      )
+    : existingSales;
+
+  // Validate explicit originalSalesIds contract when provided
+  if (hasOriginalSalesIds) {
+    for (const s of scopedExistingSales) {
+      if (!originalSalesIdSet.has(String(s.id))) {
+        const err = new Error(
+          `Order ${parentOrderNo} has changed or the edit payload is incomplete (missing line "${s.product}"). Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    const existingSaleIdSet = new Set(existingSales.map((s) => String(s.id)));
+    for (const origId of originalSalesIdSet) {
+      if (!existingSaleIdSet.has(origId)) {
+        const err = new Error(
+          `Order ${parentOrderNo} is stale (line ${origId} no longer exists). Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  } else {
+    // Reject callers that omit originalSalesIds when attempting to add or remove lines
+    if (removedSalesIdSet.size > 0) {
+      const err = new Error(
+        `Order ${parentOrderNo} update contract requires originalSalesIds when removing lines.`,
       );
+      err.statusCode = 409;
+      throw err;
     }
+    for (let idx = 0; idx < normalizedItems.length; idx++) {
+      if (!matchedSaleByItemIndex.has(idx)) {
+        const err = new Error(
+          `Order ${parentOrderNo} update contract requires originalSalesIds when adding new lines.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
+  // Validate removedSalesIds consistency
+  const existingSaleIdSet = new Set(existingSales.map((s) => String(s.id)));
+  for (const remId of removedSalesIdSet) {
+    if (!existingSaleIdSet.has(remId)) {
+      const err = new Error(
+        `Cannot remove line ${remId} because it no longer exists on order ${parentOrderNo}. Please refresh and try again.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+    if (keptSalesIds.has(remId)) {
+      const err = new Error(
+        `Inconsistent update payload: line ${remId} cannot be both kept and removed.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  // Validate quantities and product changes for matched items
+  for (let idx = 0; idx < normalizedItems.length; idx++) {
+    const item = normalizedItems[idx];
+    const prodName = (item.productName || item.product || "").trim();
+    const matchedSale = matchedSaleByItemIndex.get(idx);
 
     if (matchedSale) {
       const deliveredQty = deliveredMap.get(matchedSale.id) || 0;
@@ -4691,73 +5002,56 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
     }
   }
 
-  // Handle removed items
-  const inputSalesIds = new Set();
-  const inputProducts = new Set();
-  for (const it of normalizedItems) {
-    if (it.salesId) inputSalesIds.add(it.salesId);
-    if (it.id) inputSalesIds.add(it.id);
-    const pName = (it.productName || it.product || "").trim().toLowerCase();
-    if (pName) inputProducts.add(pName);
-  }
-
+  // Handle omitted items: require explicit removal; reject silent omissions with HTTP 409
   const updatedSales = [];
+  const removedSalesDetails = [];
 
   for (const s of existingSales) {
-    const pName = (s.product || "").trim().toLowerCase();
-    const isKept = inputSalesIds.has(s.id) || inputProducts.has(pName);
+    const isKept = keptSalesIds.has(s.id);
     if (!isKept) {
-      if (typeof orderIdentifier === "string" && orderIdentifier.startsWith("P-")) {
-        const inThisPChallan = allLinkedChallans.some(
-          (c) =>
-            c.sales_id === s.id &&
-            c.challan_no === orderIdentifier &&
-            !c.is_cancelled,
-        );
-        if (!inThisPChallan) {
-          // This sibling item was not part of this P- challan; preserve it unchanged.
-          updatedSales.push(s);
-          continue;
-        }
+      if (isPChallanScoped && !scopedExistingSales.some((sc) => sc.id === s.id)) {
+        // Sibling item outside this P- challan scope; preserve unchanged.
+        updatedSales.push(s);
+        continue;
       }
+
+      if (!removedSalesIdSet.has(String(s.id))) {
+        const err = new Error(
+          `Incomplete order update: "${s.product}" (Batch: ${s.batch_no || "0"}) was omitted from the request without explicit removal. Refresh the order and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
       const deliveredQty = deliveredMap.get(s.id) || 0;
-      if (deliveredQty > 0) {
-        const oldQty = Number(s.ordered_qty || 0);
-        const unfulfilled = oldQty - deliveredQty;
-        if (unfulfilled > 0) {
-          await restoreStock(
-            s.product,
-            s.batch_no || "0",
-            unfulfilled,
-            s.stock_category || "Available",
-            client,
-          );
-          await resolveNegativeStock(s.product, client);
-        }
-        await client.query(
-          "DELETE FROM challans WHERE sales_id = $1 AND status != 'Delivered'",
-          [s.id],
+      const hasDeliveredChallan = allLinkedChallans.some(
+        (c) => c.sales_id === s.id && c.status === "Delivered" && !c.is_cancelled,
+      );
+      if (deliveredQty > 0 || hasDeliveredChallan) {
+        const err = new Error(
+          `Cannot remove "${s.product}" (Batch: ${s.batch_no || "0"}) because ${deliveredQty} unit(s) have already been delivered.`,
         );
-        const updRes = await client.query(
-          "UPDATE sales SET ordered_qty = $1, pending_qty = 0, status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *",
-          [deliveredQty, s.id],
-        );
-        updatedSales.push(updRes.rows[0]);
-      } else {
-        const oldQty = Number(s.ordered_qty || 0);
-        if (oldQty > 0) {
-          await restoreStock(
-            s.product,
-            s.batch_no || "0",
-            oldQty,
-            s.stock_category || "Available",
-            client,
-          );
-          await resolveNegativeStock(s.product, client);
-        }
-        await client.query("DELETE FROM challans WHERE sales_id = $1", [s.id]);
-        await client.query("DELETE FROM sales WHERE id = $1", [s.id]);
+        err.statusCode = 409;
+        throw err;
       }
+
+      const oldQty = Number(s.ordered_qty || 0);
+      if (oldQty > 0) {
+        await restoreStock(
+          s.product,
+          s.batch_no || "0",
+          oldQty,
+          s.stock_category || "Available",
+          client,
+        );
+        await resolveNegativeStock(s.product, client);
+      }
+      await client.query(
+        "DELETE FROM challans WHERE sales_id = $1 AND status != 'Delivered'",
+        [s.id],
+      );
+      await client.query("DELETE FROM sales WHERE id = $1", [s.id]);
+      removedSalesDetails.push(s);
     }
   }
 
@@ -4791,7 +5085,8 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
   const runningStockMap = new Map();
 
-  for (const item of normalizedItems) {
+  for (let idx = 0; idx < normalizedItems.length; idx++) {
+    const item = normalizedItems[idx];
     const prodName = (item.productName || item.product || "").trim();
     if (!prodName) continue;
 
@@ -4805,17 +5100,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       item.notes !== undefined ? item.notes : item.remarks || "";
     const newRequestedQty = Number(item.quantity || 0);
 
-    let matchedSale = null;
-    if (item.salesId)
-      matchedSale = existingSales.find((s) => s.id === item.salesId);
-    else if (item.id)
-      matchedSale = existingSales.find((s) => s.id === item.id);
-    if (!matchedSale) {
-      matchedSale = existingSales.find(
-        (s) =>
-          (s.product || "").trim().toLowerCase() === prodName.toLowerCase(),
-      );
-    }
+    const matchedSale = matchedSaleByItemIndex.get(idx) || null;
 
     if (matchedSale) {
       const deliveredQty = deliveredMap.get(matchedSale.id) || 0;
@@ -4853,6 +5138,39 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         }
       }
 
+      // 1b. If duplicate rows were consolidated into this line, restore and remove secondary rows first
+      const extraMerged = extraMergedSalesByItemIndex.get(idx) || [];
+      for (const extraSale of extraMerged) {
+        const extraOrderedQty = Number(extraSale.ordered_qty || 0);
+        if (extraOrderedQty > 0) {
+          const extraStockCat = extraSale.stock_category || stockCat;
+          let extraUpdateCol = "available_qty";
+          if (extraStockCat === "Damage") extraUpdateCol = "damage_qty";
+          else if (extraStockCat === "Display") extraUpdateCol = "display_qty";
+          const extraPoolKey = `${(extraSale.product || "").trim().toLowerCase()}||${(extraSale.batch_no || "0").trim().toLowerCase()}||${extraUpdateCol}`;
+
+          await restoreStock(
+            extraSale.product,
+            extraSale.batch_no || "0",
+            extraOrderedQty,
+            extraStockCat,
+            client,
+          );
+          await resolveNegativeStock(extraSale.product, client);
+          if (runningStockMap.has(extraPoolKey)) {
+            runningStockMap.set(
+              extraPoolKey,
+              runningStockMap.get(extraPoolKey) + extraOrderedQty,
+            );
+          }
+        }
+        await client.query(
+          "DELETE FROM challans WHERE sales_id = $1 AND status != 'Delivered'",
+          [extraSale.id],
+        );
+        await client.query("DELETE FROM sales WHERE id = $1", [extraSale.id]);
+      }
+
       // 2. Query available stock for the target product & batch
       let totalAvailable;
       if (runningStockMap.has(poolKey)) {
@@ -4879,7 +5197,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       const fulfillableQty = Math.min(newPendingQty, Math.max(0, totalAvailable));
       const pDraftQty = Math.max(0, newPendingQty - fulfillableQty);
 
-      runningStockMap.set(poolKey, Math.max(0, totalAvailable - fulfillableQty));
+      runningStockMap.set(poolKey, totalAvailable - newPendingQty);
 
       // 4. Deduct the new undelivered quantity from stock
       let actualBatchNo = batchNo;
@@ -4904,14 +5222,30 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
       const rate = Number(matchedSale.rate || 0);
       const totalPrice = newRequestedQty * rate;
+      const effectiveBatchNo =
+        actualBatchNo || batchNo || matchedSale.batch_no || null;
+      const batchIdentity = await resolveBatchIdentity(
+        prodName,
+        effectiveBatchNo || "0",
+        client,
+      );
+      const resolvedProductId =
+        batchIdentity.productId || matchedSale.product_id || null;
+      const resolvedBatchId =
+        batchIdentity.batchId ||
+        (!productChanged &&
+        normBatchToken(effectiveBatchNo) === normBatchToken(matchedSale.batch_no)
+          ? matchedSale.batch_id
+          : null);
 
       const updateSaleRes = await client.query(
         `UPDATE sales SET 
           customer = $1, client_phone = $2, product = $3, 
           ordered_qty = $4, pending_qty = $5, total_price = $6, 
           batch_no = COALESCE($7, batch_no), stock_category = $8, 
-          remarks = $9, status = $10, order_date = $11, updated_at = CURRENT_TIMESTAMP 
-         WHERE id = $12 RETURNING *`,
+          remarks = $9, status = $10, order_date = $11,
+          product_id = $12, batch_id = $13, updated_at = CURRENT_TIMESTAMP 
+         WHERE id = $14 RETURNING *`,
         [
           finalCustomer,
           finalPhone,
@@ -4919,11 +5253,13 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           newRequestedQty,
           newPendingQty,
           totalPrice,
-          actualBatchNo || batchNo || matchedSale.batch_no || null,
+          effectiveBatchNo,
           stockCat,
           notes || matchedSale.remarks || "",
           newStatus,
           finalDate,
+          resolvedProductId,
+          resolvedBatchId,
           matchedSale.id,
         ],
       );
@@ -4953,8 +5289,19 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
               await client.query(
                 `UPDATE challans SET customer = $1, client_phone = $2, product = $3, 
                  batch_no = COALESCE($4, batch_no), quantity = $5, stock_category = $6, 
-                 notes = $7, updated_at = CURRENT_TIMESTAMP WHERE id = $8`,
-                [finalCustomer, finalPhone, prodName, actualBatchNo || batchNo || matchedSale.batch_no || "0", allocate, stockCat, notes || "", chRow.id],
+                 notes = $7, product_id = $8, batch_id = $9, updated_at = CURRENT_TIMESTAMP WHERE id = $10`,
+                [
+                  finalCustomer,
+                  finalPhone,
+                  prodName,
+                  effectiveBatchNo || "0",
+                  allocate,
+                  stockCat,
+                  notes || "",
+                  resolvedProductId,
+                  resolvedBatchId,
+                  chRow.id,
+                ],
               );
               remainingCH -= allocate;
             } else {
@@ -4964,19 +5311,21 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         } else {
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE)`,
+            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
             [
               chGroupNum,
               matchedSale.id,
               finalCustomer,
               finalPhone,
               prodName,
-              actualBatchNo || batchNo || matchedSale.batch_no || "0",
+              effectiveBatchNo || "0",
               fulfillableQty,
               newChallanStatus,
               notes,
               stockCat,
+              resolvedProductId,
+              resolvedBatchId,
             ],
           );
         }
@@ -5010,8 +5359,8 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
             `UPDATE challans SET 
               customer = $1, client_phone = $2, product = $3, 
               quantity = $4, notes = $5, stock_category = $6, 
-              batch_no = COALESCE($7, batch_no), status = $8, updated_at = CURRENT_TIMESTAMP 
-             WHERE id = $9`,
+              batch_no = COALESCE($7, batch_no), status = $8, product_id = $9, batch_id = $10, updated_at = CURRENT_TIMESTAMP 
+             WHERE id = $11`,
             [
               finalCustomer,
               finalPhone,
@@ -5019,8 +5368,10 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
               pDraftQty,
               notes,
               stockCat,
-              actualBatchNo || batchNo || matchedSale.batch_no || "0",
+              effectiveBatchNo || "0",
               pStatus,
+              resolvedProductId,
+              resolvedBatchId,
               primaryP.id,
             ],
           );
@@ -5033,19 +5384,21 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           const initialPStatus = "Pending";
           await client.query(
             `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE)`,
+            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
             [
               pGroupNum,
               matchedSale.id,
               finalCustomer,
               finalPhone,
               prodName,
-              actualBatchNo || batchNo || matchedSale.batch_no || "0",
+              effectiveBatchNo || "0",
               pDraftQty,
               initialPStatus,
               notes,
               stockCat,
+              resolvedProductId,
+              resolvedBatchId,
             ],
           );
         }
@@ -5088,10 +5441,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       );
       const pendingRemaining = newRequestedQty - fulfillableQty;
 
-      runningStockMap.set(
-        poolKey,
-        Math.max(0, totalAvailable - fulfillableQty),
-      );
+      runningStockMap.set(poolKey, totalAvailable - newRequestedQty);
 
       // Deduct stock transactionally exactly once
       const actualBatchNo = await deductStock(
@@ -5112,10 +5462,17 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         saleStatus = "Partial";
       }
 
+      const effectiveBatchNo = actualBatchNo || batchNo || null;
+      const batchIdentity = await resolveBatchIdentity(
+        prodName,
+        effectiveBatchNo || "0",
+        client,
+      );
+
       const newSaleRes = await client.query(
         `INSERT INTO sales 
-        (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-        VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11, 'Standard', $12, $13, $14, $15, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+        (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
+        VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11, 'Standard', $12, $13, $14, $15, 0, $16, $17, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
         [
           parentOrderNo,
           finalCustomer,
@@ -5128,10 +5485,12 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           GST,
           totalPrice,
           finalDate,
-          actualBatchNo || batchNo || null,
+          effectiveBatchNo,
           notes,
           saleStatus,
           stockCat,
+          batchIdentity.productId,
+          batchIdentity.batchId,
         ],
       );
       const newSale = newSaleRes.rows[0];
@@ -5144,19 +5503,21 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         }
         await client.query(
           `INSERT INTO challans 
-          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE)`,
+          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
           [
             chGroupNum,
             newSale.id,
             finalCustomer,
             finalPhone,
             prodName,
-            actualBatchNo || batchNo || "0",
+            effectiveBatchNo || "0",
             fulfillableQty,
             newChallanStatus,
             notes,
             stockCat,
+            batchIdentity.productId,
+            batchIdentity.batchId,
           ],
         );
       }
@@ -5172,26 +5533,34 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         }
         await client.query(
           `INSERT INTO challans 
-          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE)`,
+          (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
           [
             pGroupNum,
             newSale.id,
             finalCustomer,
             finalPhone,
             prodName,
-            actualBatchNo || batchNo || "0",
+            effectiveBatchNo || "0",
             pendingRemaining,
             "Pending",
             notes,
             stockCat,
+            batchIdentity.productId,
+            batchIdentity.batchId,
           ],
         );
       }
     }
   }
 
-  return { success: true, orderNo: parentOrderNo, items: updatedSales };
+  return {
+    success: true,
+    orderNo: parentOrderNo,
+    items: updatedSales,
+    oldSales: existingSales,
+    removedSales: removedSalesDetails,
+  };
 }
 
 app.put("/api/orders/group/:orderNo", async (req, res) => {
@@ -5206,14 +5575,352 @@ app.put("/api/orders/group/:orderNo", async (req, res) => {
       entityType: "order_group",
       entityId: orderNo,
       entityName: `${orderNo} - ${req.body.customer || req.body.client_name || ""}`.trim(),
-      summary: `Updated order group ${orderNo} for ${req.body.customer || req.body.client_name || "customer"}`,
-      newData: req.body,
+      summary: `Updated order group ${orderNo} for ${req.body.customer || req.body.client_name || "customer"} (${result.items.length} kept, ${result.removedSales.length} removed)`,
+      oldData: result.oldSales,
+      newData: {
+        request: req.body,
+        updatedItems: result.items,
+        removedSales: result.removedSales,
+      },
     });
-    res.json(result);
+    res.json({
+      success: result.success,
+      orderNo: result.orderNo,
+      items: result.items,
+    });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
+
+function validateChallanGroupContract(
+  existingItems,
+  items,
+  body,
+  docLabel = "challan",
+  salesResRows = [],
+) {
+  const normBatch = (b) =>
+    b !== undefined && b !== null && String(b).trim() !== ""
+      ? String(b).trim().toLowerCase()
+      : "0";
+
+  const rawOrigCh = Array.isArray(body?.originalChallanIds)
+    ? body.originalChallanIds.map((v) => String(v)).filter(Boolean)
+    : [];
+  const rawRemCh = Array.isArray(body?.removedChallanIds)
+    ? body.removedChallanIds.map((v) => String(v)).filter(Boolean)
+    : [];
+  const rawOrigSales = Array.isArray(body?.originalSalesIds)
+    ? body.originalSalesIds.map((v) => String(v)).filter(Boolean)
+    : [];
+  const rawRemSales = Array.isArray(body?.removedSalesIds)
+    ? body.removedSalesIds.map((v) => String(v)).filter(Boolean)
+    : [];
+
+  const hasOriginalChallanIds = Array.isArray(body?.originalChallanIds);
+  const hasOriginalSalesIds = Array.isArray(body?.originalSalesIds);
+  const originalChallanIdSet = new Set(rawOrigCh);
+  const removedChallanIdSet = new Set(rawRemCh);
+  const originalSalesIdSet = new Set(rawOrigSales);
+  const removedSalesIdSet = new Set(rawRemSales);
+
+  if (hasOriginalChallanIds && rawOrigCh.length !== originalChallanIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs in originalChallanIds for ${docLabel}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+  if (rawRemCh.length !== removedChallanIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs in removedChallanIds for ${docLabel}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+  if (hasOriginalSalesIds && rawOrigSales.length !== originalSalesIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs in originalSalesIds for ${docLabel}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+  if (rawRemSales.length !== removedSalesIdSet.size) {
+    const err = new Error(
+      `Duplicate IDs in removedSalesIds for ${docLabel}. Please refresh and try again.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const existingIdSet = new Set(
+    existingItems.map((ei) => String(ei.id)).filter(Boolean),
+  );
+  const existingSaleIdSet = new Set(
+    [
+      ...salesResRows.map((s) => s.id),
+      ...existingItems.map((ei) => ei.sales_id),
+    ]
+      .filter(Boolean)
+      .map(String),
+  );
+
+  if (hasOriginalChallanIds) {
+    for (const ei of existingItems) {
+      if (!originalChallanIdSet.has(String(ei.id))) {
+        const err = new Error(
+          `Incomplete ${docLabel} update: missing line "${ei.product}" (Batch: ${ei.batch_no || "0"}). Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    for (const origId of originalChallanIdSet) {
+      if (!existingIdSet.has(origId)) {
+        const err = new Error(
+          `Stale ${docLabel} update: line ${origId} no longer exists. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
+  if (hasOriginalSalesIds) {
+    for (const ei of existingItems) {
+      if (ei.sales_id && !originalSalesIdSet.has(String(ei.sales_id))) {
+        const err = new Error(
+          `Incomplete ${docLabel} update: missing sales line for "${ei.product}" (Batch: ${ei.batch_no || "0"}). Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    for (const origSaleId of originalSalesIdSet) {
+      if (!existingSaleIdSet.has(origSaleId)) {
+        const err = new Error(
+          `Stale ${docLabel} update: sales line ${origSaleId} no longer exists. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
+  // Validate unknown IDs in removed sets
+  for (const remChId of removedChallanIdSet) {
+    if (!existingIdSet.has(remChId)) {
+      const err = new Error(
+        `Cannot remove ${docLabel} line ${remChId} because it no longer exists. Please refresh and try again.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  for (const remSaleId of removedSalesIdSet) {
+    if (!existingSaleIdSet.has(remSaleId)) {
+      const err = new Error(
+        `Cannot remove sales line ${remSaleId} because it no longer exists. Please refresh and try again.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  // Strictly match each incoming item to an existing row by ID first,
+  // then unique (product, normalized batch) identity (never by array index).
+  const matchedChallanByItemIndex = new Map();
+  const matchedChallanIds = new Set();
+  const inputItemIds = new Set();
+  const inputSalesIds = new Set();
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const prodName = (item.productName || item.product || "").trim();
+    const targetBatchNorm = normBatch(
+      item.batchNo !== undefined ? item.batchNo : item.batch_no,
+    );
+
+    let matchedEi = null;
+    if (item.id) {
+      const itemIdStr = String(item.id);
+      matchedEi =
+        existingItems.find((ei) => String(ei.id) === itemIdStr) || null;
+      if (!matchedEi) {
+        const err = new Error(
+          `${docLabel} line reference (${itemIdStr}) is stale or does not belong to this ${docLabel}. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      if (matchedChallanIds.has(String(matchedEi.id))) {
+        const err = new Error(
+          `Duplicate ${docLabel} line reference (${itemIdStr}).`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    } else if (item.salesId) {
+      const saleIdStr = String(item.salesId);
+      if (existingSaleIdSet.size > 0 && !existingSaleIdSet.has(saleIdStr)) {
+        const err = new Error(
+          `Sales line reference (${saleIdStr}) is stale or does not belong to this ${docLabel}. Please refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      const candidates = existingItems.filter(
+        (ei) =>
+          !matchedChallanIds.has(String(ei.id)) &&
+          String(ei.sales_id || "") === saleIdStr,
+      );
+      if (candidates.length === 1) {
+        matchedEi = candidates[0];
+      } else if (candidates.length > 1) {
+        const exactCandidates = candidates.filter(
+          (ei) =>
+            (ei.product || "").trim().toLowerCase() ===
+              prodName.toLowerCase() &&
+            normBatch(ei.batch_no) === targetBatchNorm,
+        );
+        if (exactCandidates.length === 1) {
+          matchedEi = exactCandidates[0];
+        } else {
+          const err = new Error(
+            `Ambiguous ${docLabel} line match for sales ID ${saleIdStr}. Please refresh and try again.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+    } else {
+      const candidates = existingItems.filter(
+        (ei) =>
+          !matchedChallanIds.has(String(ei.id)) &&
+          (ei.product || "").trim().toLowerCase() ===
+            prodName.toLowerCase() &&
+          normBatch(ei.batch_no) === targetBatchNorm,
+      );
+      if (candidates.length === 1) {
+        matchedEi = candidates[0];
+      } else if (candidates.length > 1) {
+        const err = new Error(
+          `Ambiguous ${docLabel} line for "${prodName}" (Batch: ${targetBatchNorm}). Include line IDs and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+
+    if (matchedEi) {
+      matchedChallanByItemIndex.set(idx, matchedEi);
+      matchedChallanIds.add(String(matchedEi.id));
+      inputItemIds.add(String(matchedEi.id));
+      if (matchedEi.sales_id) inputSalesIds.add(String(matchedEi.sales_id));
+    }
+
+    if (item.id) inputItemIds.add(String(item.id));
+    if (Array.isArray(item.mergedIds)) {
+      for (const mId of item.mergedIds) {
+        if (!mId) continue;
+        const mIdStr = String(mId);
+        if (!existingIdSet.has(mIdStr)) {
+          const err = new Error(
+            `Merged ${docLabel} line reference (${mIdStr}) is stale or unknown.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        inputItemIds.add(mIdStr);
+        matchedChallanIds.add(mIdStr);
+      }
+    }
+    if (item.salesId) inputSalesIds.add(String(item.salesId));
+    if (Array.isArray(item.mergedSalesIds)) {
+      for (const mSaleId of item.mergedSalesIds) {
+        if (!mSaleId) continue;
+        const mSaleStr = String(mSaleId);
+        if (existingSaleIdSet.size > 0 && !existingSaleIdSet.has(mSaleStr)) {
+          const err = new Error(
+            `Merged sales line reference (${mSaleStr}) is stale or unknown.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        inputSalesIds.add(mSaleStr);
+      }
+    }
+  }
+
+  for (const remChId of removedChallanIdSet) {
+    if (inputItemIds.has(remChId)) {
+      const err = new Error(
+        `Conflicting ${docLabel} update: line ${remChId} cannot be both kept and removed.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  for (const remSaleId of removedSalesIdSet) {
+    if (inputSalesIds.has(remSaleId)) {
+      const err = new Error(
+        `Conflicting ${docLabel} update: sales line ${remSaleId} cannot be both kept and removed.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  if (!hasOriginalChallanIds) {
+    if (removedChallanIdSet.size > 0 || removedSalesIdSet.size > 0) {
+      const err = new Error(
+        `${docLabel} update contract requires originalChallanIds when removing lines.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+    for (let idx = 0; idx < items.length; idx++) {
+      if (!matchedChallanByItemIndex.has(idx)) {
+        const err = new Error(
+          `${docLabel} update contract requires originalChallanIds when adding lines.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
+  for (const ei of existingItems) {
+    const isKept =
+      (ei.id && inputItemIds.has(String(ei.id))) ||
+      (ei.sales_id && inputSalesIds.has(String(ei.sales_id)));
+
+    if (!isKept) {
+      const isExplicitlyRemoved =
+        (ei.id && removedChallanIdSet.has(String(ei.id))) ||
+        (ei.sales_id && removedSalesIdSet.has(String(ei.sales_id)));
+      if (!isExplicitlyRemoved) {
+        const err = new Error(
+          `Incomplete ${docLabel} update: "${ei.product}" (Batch: ${ei.batch_no || "0"}) was omitted without explicit removal. Refresh and try again.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
+  return {
+    removedChallanIdSet,
+    removedSalesIdSet,
+    matchedChallanByItemIndex,
+    inputItemIds,
+    inputSalesIds,
+  };
+}
 
 app.put("/api/challans/group/:challanNumber", async (req, res) => {
   let { challanNumber } = req.params;
@@ -5424,22 +6131,117 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         }
       }
 
-      // 1. Restore stock accurately for all existing items upfront
+      const {
+        removedChallanIdSet,
+        removedSalesIdSet,
+        matchedChallanByItemIndex,
+        inputItemIds: validatedInputItemIds,
+        inputSalesIds: validatedInputSalesIds,
+      } = validateChallanGroupContract(
+        existingItems,
+        items,
+        req.body,
+        "challan",
+        salesResRows,
+      );
+
+      // Fetch delivered quantities across all linked challans BEFORE any stock mutation
+      const deliveredQtyMap = new Map();
+      const deliveredChallansBySaleId = new Map();
+      if (salesResRows.length > 0) {
+        const delAllRes = await client.query(
+          "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND status = 'Delivered' AND is_cancelled = FALSE",
+          [salesResRows.map((s) => s.id)],
+        );
+        for (const s of salesResRows) {
+          const delRows = delAllRes.rows.filter((c) => c.sales_id === s.id);
+          deliveredChallansBySaleId.set(s.id, delRows);
+          const sumDel = delRows.reduce(
+            (sum, c) => sum + Number(c.quantity || 0),
+            0,
+          );
+          deliveredQtyMap.set(
+            s.id,
+            Math.max(sumDel, Number(s.delivered_qty || 0)),
+          );
+        }
+      }
+
+      // Pre-validate every kept and removed line BEFORE any stock mutation
+      for (const ei of existingItems) {
+        const isKept =
+          (ei.id && validatedInputItemIds.has(String(ei.id))) ||
+          (ei.sales_id && validatedInputSalesIds.has(String(ei.sales_id)));
+        if (!isKept && ei.sales_id) {
+          const delRows = deliveredChallansBySaleId.get(ei.sales_id) || [];
+          const delQty = deliveredQtyMap.get(ei.sales_id) || 0;
+          if (delRows.length > 0 || delQty > 0) {
+            const err = new Error(
+              `Cannot remove "${ei.product}" because ${delQty || delRows.length} delivered unit(s)/challan(s) already exist.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const targetProdName = (item.productName || item.product || "").trim();
+        const newRequestedQty = Number(item.quantity || 0);
+        const matchedEi = matchedChallanByItemIndex.get(idx) || null;
+        const saleId = item.salesId || matchedEi?.sales_id || null;
+        const saleRecord = saleId
+          ? salesResRows.find((s) => s.id === saleId) || null
+          : null;
+        if (saleRecord) {
+          const deliveredQty = deliveredQtyMap.get(saleRecord.id) || 0;
+          if (deliveredQty > 0) {
+            if (newRequestedQty < deliveredQty) {
+              const err = new Error(
+                `Quantity cannot be reduced below the delivered quantity (${deliveredQty}).`,
+              );
+              err.statusCode = 400;
+              throw err;
+            }
+            if (
+              targetProdName.toLowerCase() !==
+              (saleRecord.product || "").trim().toLowerCase()
+            ) {
+              const err = new Error(
+                "Cannot change product name on a partially delivered sale.",
+              );
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+        }
+      }
+
+      // 1. Restore ONLY undelivered stock (ordered_qty - delivered_qty) for existing items upfront
       const restoredSalesIds = new Set();
       for (const ei of existingItems) {
         if (ei.sales_id && !restoredSalesIds.has(ei.sales_id)) {
           restoredSalesIds.add(ei.sales_id);
           const sale = salesResRows.find((s) => s.id === ei.sales_id);
-          if (sale && Number(sale.ordered_qty || 0) > 0) {
+          const deliveredQty = sale ? deliveredQtyMap.get(sale.id) || 0 : 0;
+          const oldUndeliveredQty = sale
+            ? Math.max(0, Number(sale.ordered_qty || 0) - deliveredQty)
+            : 0;
+          if (sale && oldUndeliveredQty > 0) {
             await restoreStock(
               sale.product,
               sale.batch_no || "0",
-              Number(sale.ordered_qty),
+              oldUndeliveredQty,
               sale.stock_category || "Available",
               client,
             );
           }
-        } else if (!ei.sales_id && Number(ei.quantity || 0) > 0) {
+        } else if (
+          !ei.sales_id &&
+          ei.status !== "Delivered" &&
+          Number(ei.quantity || 0) > 0
+        ) {
           await restoreStock(
             ei.product,
             ei.batch_no || "0",
@@ -5451,20 +6253,12 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
       }
 
       // 2. Handle deletion of removed items from group
-      const inputItemIds = items.map((i) => i.id).filter(Boolean);
-      const inputSalesIds = items.map((i) => i.salesId).filter(Boolean);
-      const inputProducts = items
-        .map((i) => (i.productName || i.product || "").trim().toLowerCase())
-        .filter(Boolean);
       const handledRemovedSalesIds = new Set();
 
       for (const ei of existingItems) {
         const isKept =
-          (ei.id && inputItemIds.includes(ei.id)) ||
-          (ei.sales_id && inputSalesIds.includes(ei.sales_id)) ||
-          (!ei.id &&
-            !ei.sales_id &&
-            inputProducts.includes((ei.product || "").trim().toLowerCase()));
+          (ei.id && validatedInputItemIds.has(String(ei.id))) ||
+          (ei.sales_id && validatedInputSalesIds.has(String(ei.sales_id)));
 
         if (!isKept) {
           if (ei.sales_id && !handledRemovedSalesIds.has(ei.sales_id)) {
@@ -5480,13 +6274,19 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
                 challanNumber.startsWith("CH") ||
                 challanNumber.startsWith("ORD-"))
             ) {
-              const allLinked = await client.query(
-                "SELECT * FROM challans WHERE sales_id = $1",
-                [ei.sales_id],
-              );
-              const deliveredChallans = allLinked.rows.filter(
-                (c) => c.status === "Delivered" && !c.is_cancelled,
-              );
+              const deliveredChallans =
+                deliveredChallansBySaleId.get(ei.sales_id) || [];
+              if (
+                deliveredChallans.length > 0 &&
+                (removedSalesIdSet.has(String(ei.sales_id)) ||
+                  removedChallanIdSet.has(String(ei.id)))
+              ) {
+                const err = new Error(
+                  `Cannot remove "${targetProd}" because it has already-delivered challans.`,
+                );
+                err.statusCode = 409;
+                throw err;
+              }
 
               // Delete all non-delivered challans for this product/sale in this order
               await client.query(
@@ -5501,26 +6301,6 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
                 await client.query("DELETE FROM sales WHERE id = $1", [
                   ei.sales_id,
                 ]);
-              } else {
-                const totalDelivered = deliveredChallans.reduce(
-                  (sum, c) => sum + Number(c.quantity || 0),
-                  0,
-                );
-                if (totalDelivered > 0) {
-                  await deductStock(
-                    sale.product,
-                    sale.batch_no || "0",
-                    totalDelivered,
-                    sale.stock_category || "Available",
-                    client,
-                  );
-                  await resolveNegativeStock(sale.product, client);
-                }
-                const rate = Number(sale.rate || 0);
-                await client.query(
-                  "UPDATE sales SET ordered_qty = $1, delivered_qty = $1, pending_qty = 0, status = 'Delivered', total_price = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3",
-                  [totalDelivered, totalDelivered * rate, ei.sales_id],
-                );
               }
             } else {
               await client.query("DELETE FROM challans WHERE id = $1", [ei.id]);
@@ -5531,11 +6311,15 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         }
       }
 
-      for (const item of items) {
+      const challanRunningStockMap = new Map();
+
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
         const targetProdName = (item.productName || item.product || "").trim();
         if (!targetProdName) continue;
 
-        let salesId = item.salesId;
+        const matchedEi = matchedChallanByItemIndex.get(idx) || null;
+        let salesId = item.salesId || matchedEi?.sales_id || null;
         if (!salesId && item.id) {
           const foundEi = existingItems.find((ei) => ei.id === item.id);
           if (foundEi) salesId = foundEi.sales_id;
@@ -5570,7 +6354,9 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           );
           if (saleRes.rows.length > 0) {
             saleRecord = saleRes.rows[0];
-            deliveredQty = Number(saleRecord.delivered_qty || 0);
+            deliveredQty =
+              deliveredQtyMap.get(saleRecord.id) ??
+              Number(saleRecord.delivered_qty || 0);
             rate = Number(saleRecord.rate || 0);
 
             if (deliveredQty > 0) {
@@ -5599,15 +6385,23 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         if (stockCategory === "Damage") stockCol = "damage_qty";
         else if (stockCategory === "Display") stockCol = "display_qty";
 
-        // Check available stock (positive only)
-        const currentBatches = await client.query(
-          `SELECT "${stockCol}" FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`,
-          [targetProdName],
-        );
-        const tempAvail = currentBatches.rows.reduce(
-          (acc, r) => acc + Math.max(0, Number(r[stockCol] || 0)),
-          0,
-        );
+        const chPoolKey = `${targetProdName.trim().toLowerCase()}||${(batchNo || "0").trim().toLowerCase()}||${stockCol}`;
+        let tempAvail;
+        if (challanRunningStockMap.has(chPoolKey)) {
+          tempAvail = challanRunningStockMap.get(chPoolKey);
+        } else {
+          let bQuery = `SELECT "${stockCol}" FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`;
+          const bParams = [targetProdName];
+          if (isSpecified) {
+            bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
+            bParams.push(batchNo);
+          }
+          const currentBatches = await client.query(bQuery, bParams);
+          tempAvail = currentBatches.rows.reduce(
+            (acc, r) => acc + Number(r[stockCol] || 0),
+            0,
+          );
+        }
 
         const remainingToDistribute = Math.max(
           0,
@@ -5619,22 +6413,41 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         );
         const pDraftQty = Math.max(0, remainingToDistribute - fulfillableQty);
 
-        // Deduct the new stock
-        const actualBatchNo = await deductStock(
+        challanRunningStockMap.set(
+          chPoolKey,
+          tempAvail - remainingToDistribute,
+        );
+
+        // Deduct ONLY the undelivered/remaining stock (never re-deduct already-delivered quantities)
+        let actualBatchNo = null;
+        if (remainingToDistribute > 0) {
+          actualBatchNo = await deductStock(
+            targetProdName,
+            batchNo,
+            remainingToDistribute,
+            stockCategory,
+            client,
+          );
+          await resolveNegativeStock(targetProdName, client);
+        }
+
+        const effectiveChBatchNo =
+          actualBatchNo ||
+          batchNo ||
+          (deliveredQty > 0 ? saleRecord?.batch_no : null) ||
+          null;
+        const chBatchIdentity = await resolveBatchIdentity(
           targetProdName,
-          batchNo,
-          newRequestedQty,
-          stockCategory,
+          effectiveChBatchNo || "0",
           client,
         );
-        await resolveNegativeStock(targetProdName, client);
 
         // Create or Update Sales Record
         if (!salesId || !saleRecord) {
           const newSaleRes = await client.query(
             `INSERT INTO sales 
-            (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-            VALUES ($1, $2, $3, $4, $5, $6, 0, $6, 0, 0, 0, $7, 'Standard', $8, $9, 'Pending', $10, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+            (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
+            VALUES ($1, $2, $3, $4, $5, $6, 0, $6, 0, 0, 0, $7, 'Standard', $8, $9, 'Pending', $10, 0, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
             [
               parentOrderNo,
               finalCustomer,
@@ -5643,9 +6456,11 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
               parentSale ? parentSale.category : "Regular",
               newRequestedQty,
               date || new Date().toISOString().slice(0, 10),
-              actualBatchNo || batchNo || null,
+              effectiveChBatchNo,
               notes || (parentSale ? parentSale.remarks : ""),
               stockCategory,
+              chBatchIdentity.productId,
+              chBatchIdentity.batchId,
             ],
           );
           salesId = newSaleRes.rows[0].id;
@@ -5661,7 +6476,18 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
                 ? "Partial"
                 : "Pending"
               : "Delivered";
-          let updateSalesQuery = `UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, total_price = $6, batch_no = $7, stock_category = $8, remarks = $9, status = $10`;
+          const shouldPreserveDeliveredBatch =
+            deliveredQty > 0 && remainingToDistribute === 0;
+          const saleBatchNo = shouldPreserveDeliveredBatch
+            ? saleRecord.batch_no
+            : effectiveChBatchNo;
+          const saleBatchIdentity = shouldPreserveDeliveredBatch
+            ? {
+                productId: saleRecord.product_id || chBatchIdentity.productId,
+                batchId: saleRecord.batch_id || chBatchIdentity.batchId,
+              }
+            : chBatchIdentity;
+          let updateSalesQuery = `UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, total_price = $6, batch_no = $7, stock_category = $8, remarks = $9, status = $10, product_id = COALESCE($11, product_id), batch_id = COALESCE($12, batch_id)`;
           let updateParams = [
             finalCustomer,
             client_phone || "",
@@ -5669,10 +6495,12 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
             newRequestedQty,
             newPendingQtyForSale,
             newRequestedQty * rate,
-            actualBatchNo || batchNo || null,
+            saleBatchNo,
             stockCategory,
             notes || "",
             newSaleStatus,
+            saleBatchIdentity.productId,
+            saleBatchIdentity.batchId,
           ];
           if (date) {
             updateSalesQuery += `, order_date = $${updateParams.length + 1}`;
@@ -5698,18 +6526,20 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           if (existingCHChallans.rows.length > 0) {
             const primaryCH = existingCHChallans.rows[0];
             await client.query(
-              `UPDATE challans SET challan_no = $1, customer = $2, client_phone = $3, product = $4, batch_no = $5, quantity = $6, notes = $7, stock_category = $8, status = $9, created_at = $10, updated_at = CURRENT_TIMESTAMP WHERE id = $11`,
+              `UPDATE challans SET challan_no = $1, customer = $2, client_phone = $3, product = $4, batch_no = $5, quantity = $6, notes = $7, stock_category = $8, status = $9, created_at = $10, product_id = COALESCE($11, product_id), batch_id = COALESCE($12, batch_id), updated_at = CURRENT_TIMESTAMP WHERE id = $13`,
               [
                 chGroupNum,
                 finalCustomer,
                 client_phone || "",
                 targetProdName,
-                actualBatchNo || batchNo || null,
+                effectiveChBatchNo,
                 fulfillableQty,
                 notes,
                 stockCategory,
                 targetStatus,
                 date || new Date().toISOString().slice(0, 10),
+                chBatchIdentity.productId,
+                chBatchIdentity.batchId,
                 primaryCH.id,
               ],
             );
@@ -5721,20 +6551,22 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           } else {
             await client.query(
               `INSERT INTO challans
-               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, is_cancelled, stock_category, is_printed, is_built)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11, FALSE, FALSE)`,
+               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, is_cancelled, stock_category, product_id, batch_id, is_printed, is_built)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11, $12, $13, FALSE, FALSE)`,
               [
                 chGroupNum,
                 salesId,
                 finalCustomer,
                 client_phone || "",
                 targetProdName,
-                actualBatchNo || batchNo || null,
+                effectiveChBatchNo,
                 fulfillableQty,
                 targetStatus,
                 date || new Date().toISOString().slice(0, 10),
                 notes,
                 stockCategory,
+                chBatchIdentity.productId,
+                chBatchIdentity.batchId,
               ],
             );
           }
@@ -5760,17 +6592,19 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           if (existingPChallans.rows.length > 0) {
             const primaryP = existingPChallans.rows[0];
             await client.query(
-              `UPDATE challans SET challan_no = $1, customer = $2, client_phone = $3, product = $4, batch_no = $5, quantity = $6, notes = $7, stock_category = $8, status = 'Pending', created_at = $9, updated_at = CURRENT_TIMESTAMP WHERE id = $10`,
+              `UPDATE challans SET challan_no = $1, customer = $2, client_phone = $3, product = $4, batch_no = $5, quantity = $6, notes = $7, stock_category = $8, status = 'Pending', created_at = $9, product_id = COALESCE($10, product_id), batch_id = COALESCE($11, batch_id), updated_at = CURRENT_TIMESTAMP WHERE id = $12`,
               [
                 pGroupNum,
                 finalCustomer,
                 client_phone || "",
                 targetProdName,
-                actualBatchNo || batchNo || null,
+                effectiveChBatchNo,
                 pDraftQty,
                 notes,
                 stockCategory,
                 date || new Date().toISOString().slice(0, 10),
+                chBatchIdentity.productId,
+                chBatchIdentity.batchId,
                 primaryP.id,
               ],
             );
@@ -5782,19 +6616,21 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           } else {
             await client.query(
               `INSERT INTO challans
-               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, is_cancelled, stock_category, is_printed, is_built)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', $8, $9, FALSE, $10, FALSE, FALSE)`,
+               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, is_cancelled, stock_category, product_id, batch_id, is_printed, is_built)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', $8, $9, FALSE, $10, $11, $12, FALSE, FALSE)`,
               [
                 pGroupNum,
                 salesId,
                 finalCustomer,
                 client_phone || "",
                 targetProdName,
-                actualBatchNo || batchNo || null,
+                effectiveChBatchNo,
                 pDraftQty,
                 date || new Date().toISOString().slice(0, 10),
                 notes,
                 stockCategory,
+                chBatchIdentity.productId,
+                chBatchIdentity.batchId,
               ],
             );
           }
@@ -5812,6 +6648,8 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           [salesId, chGroupNum || "", pDraftQty > 0 ? pGroupNum || "" : ""],
         );
       }
+
+      return { oldItems: existingItems };
     });
 
     await logAudit(req, {
@@ -5821,11 +6659,15 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
       entityId: challanNumber,
       entityName: `${challanNumber} - ${finalCustomer || ""}`.trim(),
       summary: `Updated challan group ${challanNumber} for ${finalCustomer || "customer"}`,
+      oldData: result?.oldItems || result?.oldSales || null,
       newData: req.body,
     });
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -5996,6 +6838,9 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 }
@@ -6192,8 +7037,7 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
   const finalCustomer = customer || client_name;
 
   try {
-    await db.withTransaction(async (client) => {
-      // 1. Fetch existing delivered challans and sales (supporting both CH- and P- challans)
+    const deliveredResult = await db.withTransaction(async (client) => {
       let existingRes = await client.query(
         "SELECT * FROM challans WHERE LOWER(TRIM(challan_no)) = LOWER(TRIM($1)) AND is_cancelled = FALSE",
         [challanNumber],
@@ -6257,24 +7101,56 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
         salesResRows.find((s) => s.order_no)?.order_no ||
         existingItems.find((ei) => ei.challan_no)?.challan_no;
 
-      // 2. Restore stock for all old delivered items in this document using each row's own quantity
+      const normBatchDelivered = (b) =>
+        b !== undefined && b !== null && String(b).trim() !== ""
+          ? String(b).trim().toLowerCase()
+          : "0";
+
+      const {
+        matchedChallanByItemIndex,
+        inputItemIds: delKeptItemIds,
+        inputSalesIds: delKeptSalesIds,
+      } = validateChallanGroupContract(
+        existingItems,
+        items,
+        req.body,
+        "delivered challan",
+        salesResRows,
+      );
+
+      // 1b. Reject any attempt to remove or reduce Delivered challan quantities BEFORE stock mutation
       for (const ei of existingItems) {
-        const qtyToRestore = Number(ei.quantity || 0);
-        if (qtyToRestore > 0) {
-          await restoreStock(
-            ei.product,
-            ei.batch_no || "0",
-            qtyToRestore,
-            ei.stock_category || "Available",
-            client,
+        const isKept =
+          (ei.id && delKeptItemIds.has(String(ei.id))) ||
+          (ei.sales_id && delKeptSalesIds.has(String(ei.sales_id)));
+        if (!isKept && ei.status === "Delivered") {
+          const err = new Error(
+            `Cannot remove "${ei.product}" (Batch: ${ei.batch_no || "0"}) from delivered challan ${challanNumber} because it has already been delivered.`,
           );
+          err.statusCode = 409;
+          throw err;
         }
       }
 
-      // 2b. Validate batch availability for new items before modifying data
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const matchedEi = matchedChallanByItemIndex.get(idx) || null;
+        if (matchedEi && matchedEi.status === "Delivered") {
+          const oldQty = Number(matchedEi.quantity || 0);
+          const newQty = Number(item.quantity || 0);
+          if (newQty < oldQty) {
+            const err = new Error(
+              `Cannot reduce delivered quantity (${oldQty} -> ${newQty}) for "${matchedEi.product}" (Batch: ${matchedEi.batch_no || "0"}).`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+
+      // 2. Validate batch availability for all items BEFORE any stock/database mutation
       for (const item of items) {
         const targetProdName = (item.productName || item.product || "").trim();
-        const newRequestedQty = Number(item.quantity || 0);
         const stockCategory =
           item.stockCategory || item.stock_category || "Available";
         const rawBatchNo =
@@ -6304,20 +7180,29 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           err.statusCode = 400;
           throw err;
         }
-
-        // Edits to delivered challans allow negative stock for the matching batch.
-        // Batch existence is validated above; insufficient stock is permitted and results in negative available stock.
       }
 
-      // 2c. Delete any removed items from this challan group
-      const inputItemIds = items.map((i) => i.id).filter(Boolean);
+      // 2b. Delete only non-delivered rows if explicitly removed (Delivered removals already rejected above)
       for (const ei of existingItems) {
-        if (ei.id && !inputItemIds.includes(ei.id)) {
+        const isKept =
+          (ei.id && delKeptItemIds.has(String(ei.id))) ||
+          (ei.sales_id && delKeptSalesIds.has(String(ei.sales_id)));
+        if (!isKept && ei.id && ei.status !== "Delivered") {
+          const qtyToRestore = Number(ei.quantity || 0);
+          if (qtyToRestore > 0) {
+            await restoreStock(
+              ei.product,
+              ei.batch_no || "0",
+              qtyToRestore,
+              ei.stock_category || "Available",
+              client,
+            );
+          }
           await client.query("DELETE FROM challans WHERE id = $1", [ei.id]);
         }
       }
 
-      // 3. For each item: deduct new stock and update challans & sales records
+      // 3. Adjust stock cleanly (never restore delivered quantities unless product/batch/category changed)
       const affectedSalesIds = Array.from(
         new Set(
           existingItems
@@ -6351,15 +7236,83 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                     ? bodyNotes
                     : bodyRemarks || "";
 
-        // Deduct the new stock
-        const actualBatchNo = await deductStock(
+        const existingChallanItem =
+          matchedChallanByItemIndex.get(idx) || null;
+        const existingSaleItem = existingChallanItem?.sales_id
+          ? salesResRows.find((s) => s.id === existingChallanItem.sales_id) ||
+            null
+          : item.salesId
+            ? salesResRows.find((s) => s.id === item.salesId) || null
+            : null;
+
+        let actualBatchNo = batchNo;
+        if (existingChallanItem) {
+          const oldQty = Number(existingChallanItem.quantity || 0);
+          const sameProduct =
+            (existingChallanItem.product || "").trim().toLowerCase() ===
+            targetProdName.toLowerCase();
+          const sameBatch =
+            normBatchDelivered(existingChallanItem.batch_no) ===
+            normBatchDelivered(batchNo || existingChallanItem.batch_no);
+          const sameStockCategory =
+            (existingChallanItem.stock_category || "Available")
+              .trim()
+              .toLowerCase() === stockCategory.trim().toLowerCase();
+
+          if (sameProduct && sameBatch && sameStockCategory) {
+            // Unchanged slot: never restore delivered stock; deduct only incremental increase
+            const qtyDelta = newRequestedQty - oldQty;
+            if (qtyDelta > 0) {
+              actualBatchNo = await deductStock(
+                targetProdName,
+                batchNo || existingChallanItem.batch_no || "0",
+                qtyDelta,
+                stockCategory,
+                client,
+              );
+              await resolveNegativeStock(targetProdName, client);
+            } else {
+              actualBatchNo = existingChallanItem.batch_no || batchNo || null;
+            }
+          } else {
+            // Explicit product/batch/category replacement on challan line
+            if (oldQty > 0) {
+              await restoreStock(
+                existingChallanItem.product,
+                existingChallanItem.batch_no || "0",
+                oldQty,
+                existingChallanItem.stock_category || "Available",
+                client,
+              );
+              await resolveNegativeStock(existingChallanItem.product, client);
+            }
+            actualBatchNo = await deductStock(
+              targetProdName,
+              batchNo,
+              newRequestedQty,
+              stockCategory,
+              client,
+            );
+            await resolveNegativeStock(targetProdName, client);
+          }
+        } else {
+          // New line added to delivered challan
+          actualBatchNo = await deductStock(
+            targetProdName,
+            batchNo,
+            newRequestedQty,
+            stockCategory,
+            client,
+          );
+          await resolveNegativeStock(targetProdName, client);
+        }
+
+        const effectiveDelBatchNo = actualBatchNo || batchNo || null;
+        const delBatchIdentity = await resolveBatchIdentity(
           targetProdName,
-          batchNo,
-          newRequestedQty,
-          stockCategory,
+          effectiveDelBatchNo || "0",
           client,
         );
-        await resolveNegativeStock(targetProdName, client);
 
         // Lookup category of new product
         const productLookup = await client.query(
@@ -6370,13 +7323,6 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           productLookup.rows.length > 0
             ? productLookup.rows[0].category
             : "Other";
-
-        let existingChallanItem =
-          existingItems.find((ei) => ei.id === item.id) || existingItems[idx];
-        let existingSaleItem = existingChallanItem?.sales_id
-          ? salesResRows.find((s) => s.id === existingChallanItem.sales_id)
-          : salesResRows.find((s) => s.id === item.salesId) ||
-            salesResRows[idx];
 
         let isSharedSale = false;
         if (existingSaleItem) {
@@ -6410,9 +7356,11 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                remarks = $5, 
                customer = COALESCE($6, customer), 
                client_phone = COALESCE($7, client_phone), 
-               order_date = COALESCE($8, order_date), 
+               order_date = COALESCE($8, order_date),
+               product_id = COALESCE($9, product_id),
+               batch_id = COALESCE($10, batch_id),
                updated_at = CURRENT_TIMESTAMP 
-             WHERE id = $9`,
+             WHERE id = $11`,
             [
               targetProdName,
               prodCategory,
@@ -6422,6 +7370,8 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
               finalCustomer,
               client_phone,
               date,
+              delBatchIdentity.productId,
+              delBatchIdentity.batchId,
               existingSaleItem.id,
             ],
           );
@@ -6443,8 +7393,8 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           } else {
             const newSaleRes = await client.query(
               `INSERT INTO sales 
-                 (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-               VALUES ($1, $2, $3, $4, $5, $6, $6, 0, $7, 0, $8, $9, 'Standard', $10, $11, 'Delivered', $12, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id`,
+                 (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
+               VALUES ($1, $2, $3, $4, $5, $6, $6, 0, $7, 0, $8, $9, 'Standard', $10, $11, 'Delivered', $12, 0, $13, $14, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id`,
               [
                 parentOrderNo,
                 finalCustomer,
@@ -6455,9 +7405,11 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                 Number(existingSaleItem.rate || 0),
                 newRequestedQty * Number(existingSaleItem.rate || 0),
                 date || existingSaleItem.order_date || new Date().toISOString().slice(0, 10),
-                actualBatchNo || batchNo || null,
+                effectiveDelBatchNo,
                 notes,
                 stockCategory,
+                delBatchIdentity.productId,
+                delBatchIdentity.batchId,
               ],
             );
             targetSaleId = newSaleRes.rows[0].id;
@@ -6480,18 +7432,22 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                customer = COALESCE($6, customer), 
                client_phone = COALESCE($7, client_phone), 
                sales_id = $8, 
-               status = 'Delivered', 
+               status = 'Delivered',
+               product_id = COALESCE($9, product_id),
+               batch_id = COALESCE($10, batch_id),
                updated_at = CURRENT_TIMESTAMP 
-             WHERE id = $9`,
+             WHERE id = $11`,
             [
               targetProdName,
-              actualBatchNo || batchNo || null,
+              effectiveDelBatchNo,
               newRequestedQty,
               stockCategory,
               notes,
               finalCustomer,
               client_phone,
               existingChallanItem.sales_id,
+              delBatchIdentity.productId,
+              delBatchIdentity.batchId,
               existingChallanItem.id,
             ],
           );
@@ -6499,19 +7455,21 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           // Newly added item to delivered challan group
           await client.query(
             `INSERT INTO challans 
-               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Delivered', $8, $9, $10, FALSE, FALSE, FALSE)`,
+               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Delivered', $8, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
             [
               challanNumber,
               item.salesId || null,
               finalCustomer,
               client_phone || "",
               targetProdName,
-              actualBatchNo || batchNo || null,
+              effectiveDelBatchNo,
               newRequestedQty,
               date || new Date().toISOString().slice(0, 10),
               notes,
               stockCategory,
+              delBatchIdentity.productId,
+              delBatchIdentity.batchId,
             ],
           );
         }
@@ -6597,6 +7555,8 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           [newOrderedQty, actualDelivered, newPendingQty, newStatus, totalPrice, sId],
         );
       }
+
+      return { oldItems: existingItems };
     });
 
     await logAudit(req, {
@@ -6606,6 +7566,7 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
       entityId: challanNumber,
       entityName: `${challanNumber} - ${customer || ""}`.trim(),
       summary: `Updated delivered order group ${challanNumber} for ${customer || "customer"}`,
+      oldData: deliveredResult?.oldItems || null,
       newData: req.body,
     });
 
@@ -6733,6 +7694,9 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -6779,6 +7743,9 @@ app.put("/api/challans/group/:challanNumber/confirm", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -6861,6 +7828,9 @@ app.put("/api/challans/group/:challanNumber/deliver", async (req, res) => {
 
     res.json({ success: true, deliveryDate: effectiveDeliveryDate });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -7018,6 +7988,9 @@ app.delete("/api/challans/:id", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -7203,6 +8176,9 @@ app.post("/api/clients/bulk", async (req, res) => {
 
     res.json(responsePayload);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -7564,6 +8540,9 @@ app.post("/api/holds", async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -7708,6 +8687,9 @@ app.put("/api/holds/group", async (req, res) => {
 
     res.json({ success: true, holds: result });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -7758,6 +8740,9 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -8013,6 +8998,9 @@ app.delete("/api/holds/:id", async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/orders/group error:", err);
+    }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
@@ -8085,11 +9073,14 @@ app.get("/api/daily-export/ledger/transactions", async (req, res) => {
     const batchId = req.query.batchId && isValidUuid(String(req.query.batchId)) ? String(req.query.batchId) : null;
     const productId = req.query.productId && isValidUuid(String(req.query.productId)) ? String(req.query.productId) : null;
     const productName = req.query.productName ? String(req.query.productName) : null;
+    const unresolvedOnly =
+      req.query.unresolvedOnly === "true" || req.query.unresolvedOnly === "1";
 
     const transactions = await getLedgerTransactions({
       batchId,
       productId,
       productName,
+      unresolvedOnly,
       startDate,
       endDate,
     });
