@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS sales (
     ordered_qty INTEGER NOT NULL,
     delivered_qty INTEGER DEFAULT 0,
     pending_qty INTEGER DEFAULT 0,
+    cancelled_qty INTEGER NOT NULL DEFAULT 0,
     rate NUMERIC,
     "GST" NUMERIC DEFAULT 0,
     total_price NUMERIC,
@@ -82,21 +83,6 @@ CREATE TABLE IF NOT EXISTS sales (
     is_order BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS sales_returns (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    product_id UUID REFERENCES products(id),
-    batch_id UUID REFERENCES batches(id),
-    client_name TEXT NOT NULL,
-    client_phone TEXT,
-    price_category TEXT,
-    receive_date DATE DEFAULT CURRENT_DATE,
-    product_name TEXT NOT NULL,
-    quantity INTEGER NOT NULL,
-    batch_no TEXT,
-    notes TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS challans (
@@ -125,6 +111,45 @@ CREATE TABLE IF NOT EXISTS sales (
     delivered_at TIMESTAMP,
     delivery_date DATE,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS sales_returns (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id UUID REFERENCES products(id),
+    batch_id UUID REFERENCES batches(id),
+    sales_id UUID REFERENCES sales(id) ON DELETE SET NULL,
+    challan_id UUID REFERENCES challans(id) ON DELETE SET NULL,
+    challan_no TEXT,
+    return_type TEXT NOT NULL DEFAULT 'independent' CHECK (return_type IN ('sales_linked', 'independent', 'legacy_unallocated')),
+    status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Cancelled')),
+    cancelled_at TIMESTAMPTZ,
+    cancelled_by TEXT,
+    cancel_notes TEXT,
+    idempotency_key TEXT UNIQUE,
+    client_name TEXT NOT NULL,
+    client_phone TEXT,
+    price_category TEXT,
+    receive_date DATE DEFAULT CURRENT_DATE,
+    product_name TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    batch_no TEXT,
+    notes TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS sales_return_allocations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    sales_return_id UUID NOT NULL REFERENCES sales_returns(id) ON DELETE CASCADE,
+    sales_id UUID NOT NULL REFERENCES sales(id),
+    challan_id UUID NOT NULL REFERENCES challans(id),
+    challan_no TEXT NOT NULL,
+    product_id UUID REFERENCES products(id),
+    batch_id UUID REFERENCES batches(id),
+    allocated_qty INTEGER NOT NULL CHECK (allocated_qty > 0),
+    idempotency_key TEXT UNIQUE,
+    notes TEXT,
+    allocated_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   
   CREATE TABLE IF NOT EXISTS clients (
@@ -173,6 +198,42 @@ CREATE TABLE IF NOT EXISTS batch_rename_history (
   consumed_sale_id UUID REFERENCES sales(id)
 );
 
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  movement_type TEXT NOT NULL CHECK (movement_type IN ('IN', 'OUT')),
+  source_type TEXT NOT NULL,
+  source_id TEXT,
+  idempotency_key TEXT UNIQUE,
+  product_id UUID REFERENCES products(id),
+  batch_id UUID NOT NULL REFERENCES batches(id),
+  stock_category TEXT NOT NULL DEFAULT 'Available' CHECK (stock_category IN ('Available', 'Display', 'Damage', 'Hold')),
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  balance_before INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  effective_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  notes TEXT,
+  actor_id TEXT,
+  actor_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT,
+  username TEXT,
+  user_role TEXT,
+  module TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT,
+  entity_name TEXT,
+  summary TEXT,
+  old_data JSONB,
+  new_data JSONB,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Seed initial admin user
 INSERT INTO users (name, role, email, password) 
 VALUES ('Admin', 'Admin', 'admin@erp.com', 'admin123')
@@ -216,6 +277,13 @@ CREATE INDEX IF NOT EXISTS idx_sales_batch_id ON sales(batch_id);
 CREATE INDEX IF NOT EXISTS idx_sales_product_id ON sales(product_id);
 CREATE INDEX IF NOT EXISTS idx_sales_returns_batch_id ON sales_returns(batch_id);
 CREATE INDEX IF NOT EXISTS idx_sales_returns_product_id ON sales_returns(product_id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_sales_id ON sales_returns(sales_id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_challan_id ON sales_returns(challan_id);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_return_type ON sales_returns(return_type);
+CREATE INDEX IF NOT EXISTS idx_sales_returns_active ON sales_returns(return_type, challan_id, batch_id) WHERE status = 'Active';
+CREATE INDEX IF NOT EXISTS idx_sales_return_allocations_return_id ON sales_return_allocations(sales_return_id);
+CREATE INDEX IF NOT EXISTS idx_sales_return_allocations_challan_id ON sales_return_allocations(challan_id);
+CREATE INDEX IF NOT EXISTS idx_sales_return_allocations_sales_id ON sales_return_allocations(sales_id);
 CREATE INDEX IF NOT EXISTS idx_challans_batch_id ON challans(batch_id);
 CREATE INDEX IF NOT EXISTS idx_challans_product_id ON challans(product_id);
 CREATE INDEX IF NOT EXISTS idx_holds_batch_id ON holds(batch_id);
@@ -223,4 +291,11 @@ CREATE INDEX IF NOT EXISTS idx_holds_product_id ON holds(product_id);
 CREATE INDEX IF NOT EXISTS idx_batch_rename_history_batch_id ON batch_rename_history(batch_id);
 CREATE INDEX IF NOT EXISTS idx_batch_rename_history_changed_at ON batch_rename_history(changed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_batch_rename_history_pending ON batch_rename_history(product_id) WHERE is_consumed = FALSE;
+CREATE INDEX IF NOT EXISTS idx_stock_movements_batch_date ON stock_movements(batch_id, effective_date, created_at);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_product_date ON stock_movements(product_id, effective_date);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_source ON stock_movements(source_type, source_id);
+CREATE INDEX IF NOT EXISTS idx_challans_unique_active_p ON challans(sales_id) WHERE challan_no LIKE 'P-%' AND status = 'Pending' AND is_cancelled = FALSE;
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_module_entity ON audit_logs (module, entity_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs (user_id, created_at DESC);
 

@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { getSales, getChallans, exportCSV, addChallan, classifyPendingOrder, getBatches, getProducts, getClients, confirmChallanGroup, deleteChallanGroup, updateSale, cancelPendingDeliveryGroup, Sale, StockBatch, Challan, Product, Client, formatLocalDate, getLocalDateString } from "@/lib/store";
+import { getSales, getChallans, getSalesReturns, exportCSV, addChallan, classifyPendingOrder, getBatches, getProducts, getClients, confirmChallanGroup, deleteChallanGroup, updateSale, cancelPendingDeliveryGroup, Sale, StockBatch, Challan, Product, Client, formatLocalDate, getLocalDateString } from "@/lib/store";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Calendar } from "@/components/ui/calendar";
@@ -21,6 +21,70 @@ const parseLocalDate = (dateStr: string) => {
   const [year, month, day] = dateStr.split('-').map(Number);
   return new Date(year, month - 1, day);
 };
+
+function computeSalePendingAllocation(
+  sale: Sale,
+  saleChallans: Challan[],
+): {
+  authoritativePendingQty: number;
+  coveredQty: number;
+  unhandledPendingQty: number;
+  pendingPChallan: Challan | null;
+  hasPendingItems: boolean;
+} {
+  if (sale.status === "Cancelled") {
+    return {
+      authoritativePendingQty: 0,
+      coveredQty: 0,
+      unhandledPendingQty: 0,
+      pendingPChallan: null,
+      hasPendingItems: false,
+    };
+  }
+
+  const activeChallans = saleChallans.filter(
+    (ch) => !ch.isCancelled && ch.status !== "Cancelled",
+  );
+
+  const pendingPChallan =
+    activeChallans.find(
+      (ch) => (ch.challanNo || "").startsWith("P-") && ch.status === "Pending",
+    ) ?? null;
+
+  const derivedRemaining = Math.max(
+    0,
+    Number(sale.orderedQty || 0) -
+      Number(sale.deliveredQty || 0) -
+      Number(sale.cancelledQty || 0),
+  );
+
+  const authoritativePendingQty =
+    sale.pendingQty !== undefined && sale.pendingQty !== null
+      ? Math.min(derivedRemaining, Math.max(0, Number(sale.pendingQty)))
+      : derivedRemaining;
+
+  const coveredQty = activeChallans.reduce((sum, ch) => {
+    if (ch.status === "Delivered") return sum;
+    const chNo = ch.challanNo || "";
+    const isCH = chNo.startsWith("CH-") || chNo.startsWith("CH");
+    const isConfirmed = ch.status === "Confirmed";
+    if (isCH || isConfirmed) {
+      return sum + Number(ch.quantity || 0);
+    }
+    return sum;
+  }, 0);
+
+  const unhandledPendingQty = Math.max(0, authoritativePendingQty - coveredQty);
+  const hasPendingItems = Boolean(pendingPChallan) || unhandledPendingQty > 0;
+
+  return {
+    authoritativePendingQty,
+    coveredQty,
+    unhandledPendingQty,
+    pendingPChallan,
+    hasPendingItems,
+  };
+}
 
 const renderCustomer = (customerName: string) => {
   const match = customerName.match(/(.*?)\s*\(([^)]+)\)$/);
@@ -159,7 +223,14 @@ export default function PendingDeliveries() {
   };
 
   const refresh = useCallback(async () => {
-    const [s, b, c, prod, cl] = await Promise.all([getSales(), getBatches(), getChallans(), getProducts(), getClients()]);
+    const [s, b, c, prod, cl, sr] = await Promise.all([
+      getSales(),
+      getBatches(),
+      getChallans(),
+      getProducts(),
+      getClients(),
+      getSalesReturns().catch(() => []),
+    ]);
     setBatches(b);
     setChallans(c);
     setProducts(prod);
@@ -170,7 +241,7 @@ export default function PendingDeliveries() {
     const activeChallansBySalesId = new Map<string, Challan[]>();
     for (let i = 0; i < c.length; i++) {
       const ch = c[i];
-      if (ch.isCancelled || !ch.salesId) continue;
+      if (ch.isCancelled || ch.status === "Cancelled" || !ch.salesId) continue;
       let list = activeChallansBySalesId.get(ch.salesId);
       if (!list) {
         list = [];
@@ -181,39 +252,20 @@ export default function PendingDeliveries() {
 
     // Filter sales to ONLY show those with unhandled pending quantities or pending P-xxxx draft challans
     const pendingSales = s.filter(sale => {
-      if (sale.status === "Cancelled") return false;
-
-      const salePendingQty = Math.max(0, (sale.orderedQty || 0) - (sale.deliveredQty || 0));
-      if (salePendingQty <= 0 && (!sale.pendingQty || sale.pendingQty <= 0)) return false;
-
       const saleChallans = activeChallansBySalesId.get(sale.id) || [];
-
-      // Check if there is a P-xxxx challan waiting in Pending state
-      const hasPendingPChallan = saleChallans.some(
-        ch => ch.challanNo.startsWith("P-") && ch.status === "Pending"
-      );
-      if (hasPendingPChallan) return true;
-
-      // Calculate quantity already covered by active non-delivered CH-xxxx challans or Confirmed P-xxxx challans
-      const coveredQty = saleChallans.reduce((sum, ch) => {
-        if (ch.status === "Delivered") return sum;
-        const isCH = ch.challanNo.startsWith("CH-") || ch.challanNo.startsWith("CH");
-        const isConfirmed = ch.status === "Confirmed";
-        if (isCH || isConfirmed) {
-          return sum + Number(ch.quantity || 0);
-        }
-        return sum;
-      }, 0);
-
-      const unhandledPendingQty = Math.max(0, (sale.pendingQty || salePendingQty) - coveredQty);
-      return unhandledPendingQty > 0;
+      return computeSalePendingAllocation(sale, saleChallans).hasPendingItems;
     });
 
     setSales(pendingSales);
 
-    // Track cancelled P-xxx challans so admin can see and delete them
+    // Track cancelled draft P-xxx challans only (never expose delivered-then-cancelled or return-linked P- challans for hard delete)
+    const returnChallanIds = new Set(sr.map((r) => r.challanId).filter(Boolean));
     const cancelledP = c.filter(ch =>
-      ch.challanNo.startsWith("P-") && ch.isCancelled
+      ch.challanNo.startsWith("P-") &&
+      ch.isCancelled &&
+      !ch.deliveredAt &&
+      !ch.deliveryDate &&
+      !returnChallanIds.has(ch.id)
     );
     setCancelledPChallans(cancelledP);
   }, []);
@@ -234,20 +286,14 @@ export default function PendingDeliveries() {
     ) ?? null;
 
   const getUnhandledPendingQty = (sale: Sale): number => {
-    const saleChallans = challans.filter(ch => ch.salesId === sale.id && !ch.isCancelled);
-    const pendingP = saleChallans.find(ch => ch.challanNo.startsWith("P-") && ch.status === "Pending");
-    if (pendingP) return Number(pendingP.quantity || 0);
-
-    const coveredQty = saleChallans.reduce((sum, ch) => {
-      if (ch.status === "Delivered") return sum;
-      const isCH = ch.challanNo.startsWith("CH-") || ch.challanNo.startsWith("CH");
-      const isConfirmed = ch.status === "Confirmed";
-      if (isCH || isConfirmed) {
-        return sum + Number(ch.quantity || 0);
-      }
-      return sum;
-    }, 0);
-    return Math.max(0, (sale.pendingQty || 0) - coveredQty);
+    const saleChallans = challans.filter(
+      ch => ch.salesId === sale.id && !ch.isCancelled && ch.status !== "Cancelled",
+    );
+    const allocation = computeSalePendingAllocation(sale, saleChallans);
+    if (allocation.pendingPChallan) {
+      return Number(allocation.pendingPChallan.quantity || 0);
+    }
+    return allocation.unhandledPendingQty;
   };
 
   const handleConfirmChallan = async (challan: Challan) => {
@@ -367,9 +413,25 @@ export default function PendingDeliveries() {
 
   const handleCreateChallan = async () => {
     if (!currentSale) return;
-    const maxQty = getUnhandledPendingQty(currentSale);
-    if (challanForm.quantity <= 0 || challanForm.quantity > maxQty) {
-      toast({ title: "Invalid Quantity", description: `Quantity must be between 1 and ${maxQty}`, variant: "destructive" });
+    const saleChallans = challans.filter(
+      ch => ch.salesId === currentSale.id && !ch.isCancelled && ch.status !== "Cancelled",
+    );
+    const allocation = computeSalePendingAllocation(currentSale, saleChallans);
+    if (allocation.pendingPChallan) {
+      toast({
+        title: "Pending Challan Exists",
+        description: `An active pending challan (${allocation.pendingPChallan.challanNo}) already exists for this sale.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    const maxQty = allocation.unhandledPendingQty;
+    if (!Number.isInteger(challanForm.quantity) || challanForm.quantity <= 0 || challanForm.quantity > maxQty) {
+      toast({
+        title: "Invalid Quantity",
+        description: maxQty > 0 ? `Quantity must be a whole number between 1 and ${maxQty}` : "No remaining pending quantity available for this sale.",
+        variant: "destructive",
+      });
       return;
     }
     try {
@@ -459,19 +521,45 @@ export default function PendingDeliveries() {
 
       const displayPendingQty = getUnhandledPendingQty(s);
 
-      const totalStock = batches
-        .filter(b => {
-          const nameMatches = b.productName.trim().toLowerCase() === s.product.trim().toLowerCase();
-          if (!nameMatches) return false;
-          if (s.batchNo && s.batchNo !== "0" && s.batchNo.trim() !== "") {
-            return (b.batchNumber || "").trim().toLowerCase() === s.batchNo.trim().toLowerCase();
-          }
-          return true;
-        })
-        .reduce((acc, curr) => {
-          const col = s.stockCategory === "Display" ? curr.displayQty : s.stockCategory === "Damage" ? curr.damageQty : curr.availableQty;
-          return acc + Number(col || 0);
-        }, 0);
+      const targetBatchId = pendingChallan?.batchId || s.batchId || null;
+      const rawBatchNo = pendingChallan?.batchNo ?? s.batchNo;
+      const hasExplicitBatchNo =
+        rawBatchNo !== undefined &&
+        rawBatchNo !== null &&
+        String(rawBatchNo).trim() !== "" &&
+        String(rawBatchNo).trim().toLowerCase() !== "null" &&
+        String(rawBatchNo).trim().toLowerCase() !== "undefined";
+      const targetBatchNo = hasExplicitBatchNo
+        ? String(rawBatchNo).trim().toLowerCase()
+        : null;
+
+      const matchedBatchesById = targetBatchId
+        ? batches.filter((b) => b.id === targetBatchId)
+        : [];
+
+      const relevantBatches =
+        matchedBatchesById.length > 0
+          ? matchedBatchesById
+          : batches.filter((b) => {
+              const nameMatches =
+                b.productName.trim().toLowerCase() === s.product.trim().toLowerCase();
+              if (!nameMatches) return false;
+              if (targetBatchNo !== null) {
+                const batchNum = (b.batchNumber || "").trim().toLowerCase() || "0";
+                return batchNum === targetBatchNo;
+              }
+              return true;
+            });
+
+      const totalStock = relevantBatches.reduce((acc, curr) => {
+        const col =
+          s.stockCategory === "Display"
+            ? curr.displayQty
+            : s.stockCategory === "Damage"
+              ? curr.damageQty
+              : curr.availableQty;
+        return acc + Number(col || 0);
+      }, 0);
 
       if (!groups[groupKey]) {
         groups[groupKey] = {
@@ -875,7 +963,7 @@ export default function PendingDeliveries() {
                                     <CheckCircle2 className="mr-1 h-3.5 w-3.5" /> Confirm
                                   </Button>
                                 )
-                              ) : (
+                              ) : item.displayPendingQty > 0 ? (
                                 <Button size="sm" className="bg-green-600 hover:bg-green-700 text-xs h-7 px-2 font-semibold shadow-2xs" onClick={() => {
                                   setCurrentSale(item.sale);
                                   setChallanForm({ quantity: item.displayPendingQty, batchNo: item.sale.batchNo || "0", notes: "", stockCategory: item.sale.stockCategory || "Available" });
@@ -883,7 +971,7 @@ export default function PendingDeliveries() {
                                 }}>
                                   <FilePlus2 className="mr-1 h-3.5 w-3.5" /> Generate
                                 </Button>
-                              )}
+                              ) : null}
                               {idx === 0 && (
                                 <>
                                   <Button
@@ -1041,7 +1129,16 @@ export default function PendingDeliveries() {
                   <SelectContent>
                     {currentBatchOptions.map(bNo => {
                       const bv = bNo || "0";
-                      const mb = currentProductBatches.find(b => (b.batchNumber || "0") === bv);
+                      const mb =
+                        (currentSale?.batchId &&
+                          currentProductBatches.find(
+                            b =>
+                              b.id === currentSale.batchId &&
+                              ((b.batchNumber || "0").trim().toLowerCase() === bv.trim().toLowerCase()),
+                          )) ||
+                        currentProductBatches.find(
+                          b => (b.batchNumber || "0").trim().toLowerCase() === bv.trim().toLowerCase(),
+                        );
                       const avail = mb ? (currentSale?.stockCategory === "Display" ? mb.displayQty : currentSale?.stockCategory === "Damage" ? mb.damageQty : mb.availableQty) : 0;
                       return <SelectItem key={bv} value={bv}>{bv} {mb ? `(Stock: ${avail})` : ""}</SelectItem>;
                     })}

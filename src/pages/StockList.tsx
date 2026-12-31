@@ -9,15 +9,24 @@ import {
   deleteBatch,
   updateBatch,
   addBatch,
-  addPurchase,
   getSales,
+  previewOpeningStockImport,
+  importOpeningStock,
   Sale,
   StockBatch,
   StockStats,
+  OpeningStockImportRowInput,
+  OpeningStockImportIssue,
+  OpeningStockPreviewResponse,
+  OpeningStockImportResponse,
   CATEGORIES,
   getLocalDateString,
   formatLocalDate,
 } from "@/lib/store";
+import {
+  downloadOpeningStockTemplate,
+  parseOpeningStockFile,
+} from "@/lib/openingStockImport";
 import { format } from "date-fns";
 
 import { printElement } from "@/lib/print";
@@ -43,6 +52,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -75,6 +85,8 @@ import {
   Calendar,
   Info,
   Clock,
+  AlertTriangle,
+  CheckCircle2,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 
@@ -623,6 +635,20 @@ export default function StockList() {
   const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState("");
+  const [isOpeningImportModalOpen, setIsOpeningImportModalOpen] = useState(false);
+  const [openingStockPendingRows, setOpeningStockPendingRows] = useState<
+    OpeningStockImportRowInput[]
+  >([]);
+  const [openingStockPreview, setOpeningStockPreview] =
+    useState<OpeningStockPreviewResponse | null>(null);
+  const [openingStockResult, setOpeningStockResult] =
+    useState<OpeningStockImportResponse | null>(null);
+  const [openingStockSubmitError, setOpeningStockSubmitError] = useState<{
+    message: string;
+    validationErrors: OpeningStockImportIssue[];
+    conflicts: OpeningStockImportIssue[];
+  } | null>(null);
+  const [isConfirmingOpeningImport, setIsConfirmingOpeningImport] = useState(false);
 
   // Sold Date & Duration Filter State
   const [isPeriodFilterActive, setIsPeriodFilterActive] = useState<boolean>(false);
@@ -914,443 +940,84 @@ export default function StockList() {
     }
   };
 
-  const escapeCsvValue = (
-    value: string | number | boolean | null | undefined,
-  ) => {
-    const text = String(value ?? "");
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-
   const downloadExcelTemplate = () => {
-    const headers = [
-      "Product Name",
-      "Category",
-      "Batch Number",
-      "Supplier",
-      "Date",
-      "Available Qty",
-      "Stock Maintain",
-      "Damage Qty",
-      "Display Qty",
-      "Description",
-      "Is Not next Folder",
-      "Is Dead Stock",
-      "Is Nil",
-    ];
-    const today = getLocalDateString();
-    // Format as dd-mm-yyyy for the template (matches user CSV format)
-    const [yyyy, mm, dd] = today.split("-");
-    const sampleRow = [
-      "SUNPLY BOARD 8MM",
-      "FINE TOUCH",
-      "BATCH-001",
-      "ABC SUPPLIER",
-      `${dd}-${mm}-${yyyy}`,
-      "100",
-      "0",
-      "0",
-      "0",
-      "Optional note",
-      "No",
-      "No",
-      "No",
-    ];
-    const csv = [
-      headers.join(","),
-      sampleRow.map(escapeCsvValue).join(","),
-    ].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `stock-template-${getLocalDateString()}.csv`;
-    a.click();
+    downloadOpeningStockTemplate();
+    toast({
+      title: "Excel Template Downloaded",
+      description: "Generated 11-column Opening Stock Excel template (.xlsx).",
+    });
   };
 
-  const parseCsvLine = (line: string) => {
-    const cells: string[] = [];
-    let current = "";
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i += 1) {
-      const char = line[i];
-      const next = line[i + 1];
-      if (char === '"' && inQuotes && next === '"') {
-        current += '"';
-        i += 1;
-      } else if (char === '"') {
-        inQuotes = !inQuotes;
-      } else if (char === "," && !inQuotes) {
-        cells.push(current.trim());
-        current = "";
-      } else {
-        current += char;
-      }
-    }
-    cells.push(current.trim());
-    return cells;
+  const resetOpeningImportDialog = () => {
+    setIsOpeningImportModalOpen(false);
+    setOpeningStockPendingRows([]);
+    setOpeningStockPreview(null);
+    setOpeningStockResult(null);
+    setOpeningStockSubmitError(null);
+    setIsConfirmingOpeningImport(false);
   };
 
   const handleImportFile = async (file: File) => {
-    // flushSync forces React to render immediately so the spinner is visible
     flushSync(() => {
       setIsImporting(true);
-      setImportProgress("Reading file...");
+      setImportProgress("Reading Excel/CSV file...");
     });
     try {
-    const text = await file.text();
-    const lines = text.split(/\r?\n/).filter((line) => line.trim());
-    if (lines.length < 2) {
-      toast({
-        title: "Invalid file",
-        description:
-          "Template must include a header row and at least one data row.",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    const headers = parseCsvLine(lines[0]).map((h) => h.trim());
-
-    // Define helper to match headers
-    const findHeader = (possibleNames: string[]) => {
-      return headers.find((h) =>
-        possibleNames.some(
-          (name) => h.trim().toLowerCase() === name.toLowerCase(),
-        ),
+      const { rows } = await parseOpeningStockFile(file);
+      flushSync(() =>
+        setImportProgress(`Validating ${rows.length} row(s) & checking conflicts...`),
       );
-    };
-
-    const mapKeys = {
-      productName: findHeader([
-        "Product Name",
-        "productName",
-        "product_name",
-        "product",
-      ]),
-      category: findHeader(["Category", "category"]),
-      batchNumber: findHeader([
-        "Batch Number",
-        "Batch No",
-        "batchNum",
-        "batchNumber",
-        "batchNo",
-        "batch_number",
-      ]),
-      supplier: findHeader([
-        "Supplier",
-        "Supplier Name",
-        "supplier",
-        "supplierName",
-        "supplier_name",
-      ]),
-      quantity: findHeader(["Quantity", "quantity", "Qty", "qty"]),
-      date: findHeader(["Date", "date"]),
-      availableQty: findHeader([
-        "Available Qty",
-        "availableQty",
-        "available_qty",
-        "available",
-      ]),
-      stockMaintain: findHeader([
-        "Stock Maintain",
-        "stockMaintain",
-        "stock_maintain",
-        "Maintain Stock",
-        "maintain_stock",
-        "maintain_qty",
-        "Min Stock",
-        "min_stock",
-      ]),
-      damageQty: findHeader([
-        "Damage Qty",
-        "damageQty",
-        "damage_qty",
-        "damage",
-      ]),
-      displayQty: findHeader([
-        "Display Qty",
-        "displayQty",
-        "display_qty",
-        "display",
-        "nilQty",
-        "nil_qty",
-      ]),
-      description: findHeader([
-        "Description",
-        "description",
-        "desc",
-        "notes",
-        "narration",
-      ]),
-      isNil: findHeader([
-        "Is Not next Folder",
-        "isNotNextFolder",
-        "isNil",
-        "is_nil",
-        "not next folder",
-      ]),
-      isCancelled: findHeader([
-        "Is Dead Stock",
-        "isCancelled",
-        "is_cancelled",
-        "dead stock",
-        "deadstock",
-      ]),
-      isDeadStock: findHeader([
-        "Is Nil",
-        "isDeadStock",
-        "is_dead_stock",
-        "nil",
-      ]),
-    };
-
-    if (
-      !mapKeys.productName ||
-      !mapKeys.category ||
-      (!mapKeys.availableQty && !mapKeys.quantity)
-    ) {
-      toast({
-        title: "Invalid template",
-        description:
-          "Template must include columns for Product Name, Category, and Available Qty (or Quantity).",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    let created = 0;
-    let updated = 0;
-    const currentBatches = await getBatches();
-    const existingByKey = new Set(
-      currentBatches.map(
-        (b) =>
-          `${b.productName.trim().toLowerCase()}||${(b.batchNumber || "").trim().toLowerCase()}`,
-      ),
-    );
-
-    // Parse the rows to process them in two steps
-    interface ParsedRow {
-      productName: string;
-      category: string;
-      batchNumber: string;
-      supplier: string;
-      quantity: number;
-      date: string;
-      availableQty: number;
-      stockMaintain: number;
-      damageQty: number;
-      displayQty: number;
-      description: string;
-      isNil: boolean;
-      isCancelled: boolean;
-      isDeadStock: boolean;
-    }
-
-    const parsedRows: ParsedRow[] = [];
-
-    const parseBoolValue = (val: any) => {
-      const s = String(val || "").trim().toLowerCase();
-      return s === "true" || s === "yes" || s === "1";
-    };
-
-    for (const line of lines.slice(1)) {
-      const values = parseCsvLine(line);
-      if (!values.some(Boolean)) continue;
-      const row: Record<string, string> = {};
-      headers.forEach((header, index) => {
-        row[header] = values[index] ?? "";
-      });
-
-      const productName = mapKeys.productName
-        ? row[mapKeys.productName]?.trim()
-        : "";
-      const category = mapKeys.category ? row[mapKeys.category]?.trim() : "";
-      if (!productName || !category) continue;
-
-      const batchNumberRaw = mapKeys.batchNumber
-        ? row[mapKeys.batchNumber]?.trim() || "0"
-        : "0";
-      let batchNumbers = batchNumberRaw
-        .split(/[,/|;]+/)
-        .map((b) => b.trim())
-        .filter(Boolean);
-      if (batchNumbers.length === 0) {
-        batchNumbers = ["0"];
-      }
-      const count = batchNumbers.length;
-
-      const supplier = mapKeys.supplier
-        ? row[mapKeys.supplier]?.trim() || ""
-        : "";
-      // Parse date – support both dd-mm-yyyy and yyyy-mm-dd formats
-      const rawDate = mapKeys.date ? row[mapKeys.date]?.trim() || "" : "";
-      let date: string;
-      if (rawDate.match(/^(\d{2})-(\d{2})-(\d{4})$/)) {
-        // Convert dd-mm-yyyy → yyyy-mm-dd
-        const [dd, mm, yyyy] = rawDate.split("-");
-        date = `${yyyy}-${mm}-${dd}`;
-      } else if (rawDate.match(/^\d{4}-\d{2}-\d{2}$/)) {
-        date = rawDate;
-      } else {
-        date = getLocalDateString();
-      }
-
-      const damageQty = mapKeys.damageQty
-        ? Number(row[mapKeys.damageQty] || 0)
-        : 0;
-      const displayQty = mapKeys.displayQty
-        ? Number(row[mapKeys.displayQty] || 0)
-        : 0;
-      const stockMaintain = mapKeys.stockMaintain
-        ? Number(row[mapKeys.stockMaintain] || 0)
-        : 0;
-      const description = mapKeys.description
-        ? row[mapKeys.description]?.trim() || ""
-        : "";
-      const isNil = mapKeys.isNil ? parseBoolValue(row[mapKeys.isNil]) : false;
-      const isCancelled = mapKeys.isCancelled
-        ? parseBoolValue(row[mapKeys.isCancelled])
-        : false;
-      const isDeadStock = mapKeys.isDeadStock
-        ? parseBoolValue(row[mapKeys.isDeadStock])
-        : false;
-
-      // CSV columns are separate counts: availableQty, damageQty, displayQty
-      // Total quantity = sum of all three
-      let availableQty = 0;
-      let quantity = 0;
-
-      if (mapKeys.availableQty) {
-        const rawAvail = row[mapKeys.availableQty];
-        availableQty = rawAvail !== undefined && rawAvail !== "" ? Number(rawAvail) : 0;
-        if (Number.isNaN(availableQty)) availableQty = 0;
-      } else if (mapKeys.quantity) {
-        availableQty = Number(row[mapKeys.quantity] || 0);
-        if (Number.isNaN(availableQty)) availableQty = 0;
-      }
-
-      // Total = available + damage + display
-      quantity = availableQty + damageQty + displayQty;
-      if (quantity < 0) quantity = 0;
-
-      batchNumbers.forEach((bNum, idx) => {
-        const qtyForBatch =
-          Math.floor(quantity / count) + (idx === 0 ? quantity % count : 0);
-        const availForBatch =
-          Math.floor(availableQty / count) +
-          (idx === 0 ? availableQty % count : 0);
-        const dmgForBatch =
-          Math.floor(damageQty / count) + (idx === 0 ? damageQty % count : 0);
-        const dispForBatch =
-          Math.floor(displayQty / count) + (idx === 0 ? displayQty % count : 0);
-
-        parsedRows.push({
-          productName,
-          category,
-          batchNumber: bNum,
-          supplier,
-          quantity: qtyForBatch,
-          date,
-          availableQty: availForBatch,
-          stockMaintain,
-          damageQty: dmgForBatch,
-          displayQty: dispForBatch,
-          description,
-          isNil,
-          isCancelled,
-          isDeadStock,
-        });
-      });
-    }
-
-    setImportProgress(`Parsing ${parsedRows.length} rows...`);
-    // Step 1: Record purchases (this ensures batches are created/updated in db)
-    for (let i = 0; i < parsedRows.length; i++) {
-      const row = parsedRows[i];
-      flushSync(() => setImportProgress(`Saving ${i + 1} of ${parsedRows.length}...`));
-      await addPurchase({
-        supplierName: row.supplier,
-        supplierPhone: "",
-        productName: row.productName,
-        category: row.category,
-        quantity: row.quantity,
-        rate: 0,
-        totalAmount: 0,
-        batchNumber: row.batchNumber,
-        date: row.date,
-      });
-
-      const key = `${row.productName.toLowerCase()}||${row.batchNumber.toLowerCase()}`;
-      if (existingByKey.has(key)) {
-        updated += 1;
-      } else {
-        created += 1;
-        existingByKey.add(key);
-      }
-    }
-
-    // Step 2: Aggregate stock by (productName, batchNumber) so combined stock totals (e.g. MA 845 = 3 + 1 = 4) are preserved
-    const aggregatedBatches = new Map<string, ParsedRow>();
-    for (const row of parsedRows) {
-      const key = `${row.productName.trim().toLowerCase()}||${(row.batchNumber || "0").trim().toLowerCase()}`;
-      const existing = aggregatedBatches.get(key);
-      if (!existing) {
-        aggregatedBatches.set(key, { ...row });
-      } else {
-        existing.quantity += row.quantity;
-        existing.availableQty += row.availableQty;
-        existing.damageQty += row.damageQty;
-        existing.displayQty += row.displayQty;
-        if (row.stockMaintain) existing.stockMaintain = row.stockMaintain;
-        if (row.isNil) existing.isNil = true;
-        if (row.isCancelled) existing.isCancelled = true;
-        if (row.isDeadStock) existing.isDeadStock = true;
-        if (!existing.description && row.description) existing.description = row.description;
-        if (!existing.supplier && row.supplier) existing.supplier = row.supplier;
-      }
-    }
-
-    const latestBatches = await getBatches();
-    for (const row of Array.from(aggregatedBatches.values())) {
-      const match = latestBatches.find(
-        (b) =>
-          b.productName.trim().toLowerCase() ===
-            row.productName.toLowerCase() &&
-          (b.batchNumber || "").trim().toLowerCase() ===
-            row.batchNumber.toLowerCase(),
-      );
-
-      if (match) {
-        await updateBatch(match.id, {
-          category: row.category,
-          supplier: row.supplier,
-          quantity: row.quantity,
-          availableQty: row.availableQty,
-          stockMaintain: row.stockMaintain,
-          damageQty: row.damageQty,
-          displayQty: row.displayQty,
-          description: row.description,
-          isNil: row.isNil,
-          isCancelled: row.isCancelled,
-          isDeadStock: row.isDeadStock,
-        });
-      }
-    }
-
-    setImportProgress("Refreshing stock list...");
-    refreshData();
-    toast({
-      title: "Import complete",
-      description: `${created} added, ${updated} updated.`,
-    });
+      const preview = await previewOpeningStockImport(rows);
+      setOpeningStockPendingRows(rows);
+      setOpeningStockPreview(preview);
+      setOpeningStockResult(null);
+      setOpeningStockSubmitError(null);
+      setIsOpeningImportModalOpen(true);
     } catch (err: any) {
       toast({
-        title: "Import failed",
-        description: err?.message || "An error occurred during import.",
+        title: "Failed to read Opening Stock file",
+        description: err?.message || "An error occurred while parsing the file.",
         variant: "destructive",
       });
     } finally {
       setIsImporting(false);
       setImportProgress("");
+    }
+  };
+
+  const handleConfirmOpeningStockImport = async () => {
+    if (!openingStockPendingRows.length || !openingStockPreview?.canImport) {
+      return;
+    }
+    setIsConfirmingOpeningImport(true);
+    setOpeningStockSubmitError(null);
+    try {
+      const result = await importOpeningStock(openingStockPendingRows);
+      setOpeningStockResult(result);
+      refreshData();
+      window.dispatchEvent(new CustomEvent("erp-stock-updated"));
+      toast({
+        title: "Opening Stock Import Complete",
+        description: `Imported ${result.totalProducts} product(s), ${result.totalBatches} batch(es), Total Qty ${result.totals.totalQty}.`,
+      });
+    } catch (err: any) {
+      const validationErrors = Array.isArray(err?.validationErrors)
+        ? err.validationErrors
+        : [];
+      const conflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
+      setOpeningStockSubmitError({
+        message: err?.message || "Opening stock import failed. No changes were saved.",
+        validationErrors,
+        conflicts,
+      });
+      toast({
+        title: "Opening Stock Import Rejected",
+        description:
+          err?.message || "Transaction rolled back cleanly; no database changes applied.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsConfirmingOpeningImport(false);
     }
   };
 
@@ -1705,7 +1372,7 @@ export default function StockList() {
           </Button>
           <Button variant="outline" size="sm" onClick={downloadExcelTemplate} disabled={isImporting}>
             <Download className="mr-1 h-4 w-4" />
-            Download Template
+            Download Excel Template
           </Button>
           <Button
             variant="outline"
@@ -1721,14 +1388,15 @@ export default function StockList() {
             ) : (
               <>
                 <Upload className="mr-1 h-4 w-4" />
-                Import Template
+                Import Opening Stock
               </>
             )}
           </Button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
+            accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
+            data-testid="opening-stock-file-input"
             className="hidden"
             onChange={async (e) => {
               const file = e.target.files?.[0];
@@ -2380,11 +2048,15 @@ export default function StockList() {
                           )}
                         </div>
                       ) : (
-                        b.quantity -
-                        b.availableQty -
-                        (b.displayQty || 0) -
-                        (b.damageQty || 0) -
-                        (b.holdQty || 0) || 0
+                        Math.max(
+                          0,
+                          Number(b.quantity || 0) +
+                            Number(b.independentReturnedQty || 0) -
+                            Number(b.availableQty || 0) -
+                            Number(b.displayQty || 0) -
+                            Number(b.damageQty || 0) -
+                            Number(b.holdQty || 0),
+                        )
                       )}
                     </TableCell>
                     <TableCell className="border-2 border-slate-300 px-4 py-3 align-middle text-right font-bold text-emerald-700">
@@ -2886,6 +2558,312 @@ export default function StockList() {
               Close
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Opening Stock Import Preview & Confirmation Dialog */}
+      <Dialog
+        open={isOpeningImportModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !isConfirmingOpeningImport) {
+            resetOpeningImportDialog();
+          }
+        }}
+      >
+        <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              {openingStockResult ? (
+                <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+              ) : (
+                <Upload className="h-5 w-5 text-primary" />
+              )}
+              <span>
+                {openingStockResult
+                  ? "Opening Stock Import Summary"
+                  : "Opening Stock Import Preview"}
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              {openingStockResult
+                ? "All validated opening stock balances were committed in a single database transaction with explicit opening_stock movements."
+                : "Review parsed products, batches, category totals, validation errors, and existing-batch conflicts before confirming."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {openingStockResult ? (
+            <div className="space-y-4 overflow-y-auto py-2" data-testid="opening-stock-final-summary">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div className="p-2.5 rounded border bg-slate-50">
+                  <div className="text-[11px] text-slate-600">Products Imported</div>
+                  <div className="text-lg font-bold font-mono">{openingStockResult.totalProducts}</div>
+                </div>
+                <div className="p-2.5 rounded border bg-slate-50">
+                  <div className="text-[11px] text-slate-600">Batches Created</div>
+                  <div className="text-lg font-bold font-mono">{openingStockResult.totalBatches}</div>
+                </div>
+                <div className="p-2.5 rounded border bg-emerald-50">
+                  <div className="text-[11px] text-emerald-700">Available</div>
+                  <div className="text-lg font-bold font-mono text-emerald-900">
+                    {openingStockResult.totals.availableQty}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded border bg-indigo-50">
+                  <div className="text-[11px] text-indigo-700">Display</div>
+                  <div className="text-lg font-bold font-mono text-indigo-900">
+                    {openingStockResult.totals.displayQty}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded border bg-rose-50">
+                  <div className="text-[11px] text-rose-700">Damaged</div>
+                  <div className="text-lg font-bold font-mono text-rose-900">
+                    {openingStockResult.totals.damageQty}
+                  </div>
+                </div>
+              </div>
+              <div className="p-3 rounded border border-emerald-200 bg-emerald-50 text-xs text-emerald-900">
+                Total Opening Stock Imported: <strong>{openingStockResult.totals.totalQty}</strong> units across{" "}
+                <strong>{openingStockResult.totalsByCategory.length}</strong> category(ies). Recorded separately from Purchases.
+              </div>
+              <DialogFooter>
+                <Button onClick={resetOpeningImportDialog}>Done</Button>
+              </DialogFooter>
+            </div>
+          ) : (
+            openingStockPreview && (
+              <div className="space-y-4 overflow-y-auto py-1 flex-1">
+                {/* Summary Cards */}
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2" data-testid="opening-stock-preview-summary">
+                  <div className="p-2.5 rounded border bg-slate-50">
+                    <div className="text-[11px] text-slate-600">Total Products</div>
+                    <div className="text-base font-bold font-mono">{openingStockPreview.totalProducts}</div>
+                  </div>
+                  <div className="p-2.5 rounded border bg-slate-50">
+                    <div className="text-[11px] text-slate-600">Total Batches</div>
+                    <div className="text-base font-bold font-mono">{openingStockPreview.totalBatches}</div>
+                  </div>
+                  <div className="p-2.5 rounded border bg-emerald-50">
+                    <div className="text-[11px] text-emerald-700">Available Qty</div>
+                    <div className="text-base font-bold font-mono text-emerald-900">
+                      {openingStockPreview.totals.availableQty}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded border bg-indigo-50">
+                    <div className="text-[11px] text-indigo-700">Display Qty</div>
+                    <div className="text-base font-bold font-mono text-indigo-900">
+                      {openingStockPreview.totals.displayQty}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded border bg-rose-50">
+                    <div className="text-[11px] text-rose-700">Damage Qty</div>
+                    <div className="text-base font-bold font-mono text-rose-900">
+                      {openingStockPreview.totals.damageQty}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded border bg-blue-50">
+                    <div className="text-[11px] text-blue-700">Total Opening</div>
+                    <div className="text-base font-bold font-mono text-blue-900">
+                      {openingStockPreview.totals.totalQty}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Validation Errors */}
+                {(openingStockPreview.validationErrors.length > 0 ||
+                  (openingStockSubmitError?.validationErrors?.length || 0) > 0) && (
+                  <div
+                    className="rounded border border-rose-300 bg-rose-50 p-3 space-y-1.5"
+                    data-testid="opening-stock-validation-errors"
+                  >
+                    <div className="text-xs font-bold text-rose-900 flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-rose-600" />
+                      <span>
+                        Row Validation Errors (
+                        {(openingStockSubmitError?.validationErrors?.length
+                          ? openingStockSubmitError.validationErrors
+                          : openingStockPreview.validationErrors
+                        ).length}
+                        ) — Fix before importing
+                      </span>
+                    </div>
+                    <ul className="text-xs text-rose-800 space-y-1 max-h-32 overflow-y-auto list-disc pl-4">
+                      {(openingStockSubmitError?.validationErrors?.length
+                        ? openingStockSubmitError.validationErrors
+                        : openingStockPreview.validationErrors
+                      ).map((e, idx) => (
+                        <li key={`val-err-${idx}`}>
+                          Row {e.rowNumber}
+                          {e.productName ? ` (${e.productName}${e.batchNum ? ` / Batch ${e.batchNum}` : ""})` : ""}:{" "}
+                          {e.message}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Existing Batch / Hold Conflicts */}
+                {(openingStockPreview.conflicts.length > 0 ||
+                  (openingStockSubmitError?.conflicts?.length || 0) > 0) && (
+                  <div
+                    className="rounded border border-amber-300 bg-amber-50 p-3 space-y-1.5"
+                    data-testid="opening-stock-conflicts"
+                  >
+                    <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-600" />
+                      <span>
+                        Existing Batch Conflicts (
+                        {(openingStockSubmitError?.conflicts?.length
+                          ? openingStockSubmitError.conflicts
+                          : openingStockPreview.conflicts
+                        ).length}
+                        ) — Existing stock will not be overwritten
+                      </span>
+                    </div>
+                    <ul className="text-xs text-amber-900 space-y-1 max-h-32 overflow-y-auto list-disc pl-4">
+                      {(openingStockSubmitError?.conflicts?.length
+                        ? openingStockSubmitError.conflicts
+                        : openingStockPreview.conflicts
+                      ).map((c, idx) => (
+                        <li key={`conflict-${idx}`}>
+                          Row {c.rowNumber} ({c.productName} / Batch {c.batchNum}): {c.message}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {openingStockSubmitError &&
+                  openingStockSubmitError.validationErrors.length === 0 &&
+                  openingStockSubmitError.conflicts.length === 0 && (
+                    <div className="rounded border border-rose-300 bg-rose-50 p-2.5 text-xs text-rose-900">
+                      {openingStockSubmitError.message}
+                    </div>
+                  )}
+
+                {/* Category Breakdown */}
+                {openingStockPreview.totalsByCategory.length > 0 && (
+                  <div className="border rounded overflow-hidden">
+                    <div className="bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700 border-b">
+                      Quantities by Category
+                    </div>
+                    <Table>
+                      <TableHeader className="text-[11px] bg-slate-50">
+                        <TableRow>
+                          <TableHead className="h-8">Category</TableHead>
+                          <TableHead className="h-8 text-right">Products</TableHead>
+                          <TableHead className="h-8 text-right">Batches</TableHead>
+                          <TableHead className="h-8 text-right">Available</TableHead>
+                          <TableHead className="h-8 text-right">Damage</TableHead>
+                          <TableHead className="h-8 text-right">Display</TableHead>
+                          <TableHead className="h-8 text-right font-bold">Total</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody className="text-xs">
+                        {openingStockPreview.totalsByCategory.map((cat) => (
+                          <TableRow key={cat.category}>
+                            <TableCell className="py-1.5 font-medium">{cat.category}</TableCell>
+                            <TableCell className="py-1.5 text-right font-mono">{cat.products}</TableCell>
+                            <TableCell className="py-1.5 text-right font-mono">{cat.batches}</TableCell>
+                            <TableCell className="py-1.5 text-right font-mono text-emerald-700">
+                              {cat.availableQty}
+                            </TableCell>
+                            <TableCell className="py-1.5 text-right font-mono text-rose-700">
+                              {cat.damageQty}
+                            </TableCell>
+                            <TableCell className="py-1.5 text-right font-mono text-indigo-700">
+                              {cat.displayQty}
+                            </TableCell>
+                            <TableCell className="py-1.5 text-right font-mono font-bold">
+                              {cat.totalQty}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+
+                {/* Row Preview Table */}
+                {openingStockPreview.rows.length > 0 && (
+                  <div className="border rounded overflow-hidden">
+                    <div className="bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700 border-b">
+                      Parsed Opening Stock Rows ({openingStockPreview.rows.length})
+                    </div>
+                    <div className="max-h-48 overflow-y-auto">
+                      <Table>
+                        <TableHeader className="text-[11px] bg-slate-50 sticky top-0">
+                          <TableRow>
+                            <TableHead className="h-8">Row</TableHead>
+                            <TableHead className="h-8">Product</TableHead>
+                            <TableHead className="h-8">Category</TableHead>
+                            <TableHead className="h-8">Batch</TableHead>
+                            <TableHead className="h-8">Date</TableHead>
+                            <TableHead className="h-8 text-right">Avail</TableHead>
+                            <TableHead className="h-8 text-right">Dmg</TableHead>
+                            <TableHead className="h-8 text-right">Disp</TableHead>
+                            <TableHead className="h-8">Supplier</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody className="text-xs">
+                          {openingStockPreview.rows.map((r) => (
+                            <TableRow key={`prev-row-${r.rowNumber}-${r.productName}-${r.batchNum}`}>
+                              <TableCell className="py-1.5 font-mono text-slate-500">
+                                {r.rowNumber}
+                              </TableCell>
+                              <TableCell className="py-1.5 font-semibold">{r.productName}</TableCell>
+                              <TableCell className="py-1.5">{r.category}</TableCell>
+                              <TableCell className="py-1.5 font-mono">{r.batchNum}</TableCell>
+                              <TableCell className="py-1.5 font-mono">
+                                {formatLocalDate(r.date)}
+                              </TableCell>
+                              <TableCell className="py-1.5 text-right font-mono">
+                                {r.availableQty}
+                              </TableCell>
+                              <TableCell className="py-1.5 text-right font-mono">
+                                {r.damageQty}
+                              </TableCell>
+                              <TableCell className="py-1.5 text-right font-mono">
+                                {r.displayQty}
+                              </TableCell>
+                              <TableCell className="py-1.5 text-slate-600">
+                                {r.supplier || "-"}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                )}
+
+                <DialogFooter className="gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={resetOpeningImportDialog}
+                    disabled={isConfirmingOpeningImport}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={handleConfirmOpeningStockImport}
+                    disabled={!openingStockPreview.canImport || isConfirmingOpeningImport}
+                    data-testid="confirm-opening-stock-import-btn"
+                  >
+                    {isConfirmingOpeningImport ? (
+                      <>
+                        <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                        Committing Import...
+                      </>
+                    ) : (
+                      "Confirm Opening Stock Import"
+                    )}
+                  </Button>
+                </DialogFooter>
+              </div>
+            )
+          )}
         </DialogContent>
       </Dialog>
     </div>

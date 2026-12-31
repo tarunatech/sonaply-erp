@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { addSale, addSaleBulk, addClient, getBatches, getClients, getSales, getChallans, getRecentBatchUpdateProducts, addHold, cancelHold, updateHoldGroup, updateSale, deleteSale, deleteChallanGroup, exportCSV, confirmSale, deliverSale, updateChallanGroup, updateDeliveredOrderGroup, updateOrderGroup, Sale, Client, StockBatch, Challan, generateWhatsAppLink, getLocalDateString } from "@/lib/store";
+import { CancelOrderDialog } from "@/components/CancelOrderDialog";
 import { Hand } from "lucide-react";
 
 import { printElement } from "@/lib/print";
@@ -69,8 +70,8 @@ const getBatchStatusInfo = (b?: StockBatch) => {
   }
   return null;
 };
-import { Download, Printer, MessageCircle, Plus, Trash2, Pencil, CheckCircle2, Truck, Calendar as CalendarIcon, X, Check, Loader2 } from "lucide-react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogTrigger } from "@/components/ui/dialog";
+import { Download, Printer, MessageCircle, Plus, Trash2, Pencil, CheckCircle2, Truck, Calendar as CalendarIcon, X, Check, Loader2, Ban } from "lucide-react";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from "@/components/ui/dialog";
 
 const PRICE_CATEGORIES = ['Regular', 'Premium', 'Only Cash'];
 
@@ -131,6 +132,12 @@ export default function SalesPage() {
   const [recentUpdatedProductIds, setRecentUpdatedProductIds] = useState<Set<string>>(new Set());
   const [recentUpdatedProductNames, setRecentUpdatedProductNames] = useState<Set<string>>(new Set());
   const [editingSale, setEditingSale] = useState<any>(null);
+  const [cancelOrderTarget, setCancelOrderTarget] = useState<{
+    orderNo: string;
+    id: string;
+    customer: string;
+    items: Sale[];
+  } | null>(null);
   const productInputsRef = useRef<(HTMLInputElement | null)[]>([]);
   const orderDateRef = useRef<HTMLButtonElement>(null);
   const clientInputRef = useRef<HTMLInputElement>(null);
@@ -693,14 +700,17 @@ export default function SalesPage() {
         );
         const totalDelivered = sortedItems.reduce((sum, i) => sum + (Number(i.deliveredQty) || 0), 0);
         const totalPending = sortedItems.reduce((sum, i) => sum + (Number(i.pendingQty) || 0), 0);
+        const totalCancelled = sortedItems.reduce((sum, i) => sum + (Number(i.cancelledQty) || 0), 0);
         const allCancelled = sortedItems.every(i => i.status === 'Cancelled');
 
         let status = sortedItems[0].status;
         if (allCancelled) {
           status = 'Cancelled';
-        } else if (totalDelivered > 0 && totalPending === 0) {
+        } else if (totalDelivered > 0 && totalPending === 0 && totalCancelled === 0) {
           status = 'Delivered';
-        } else if (totalDelivered > 0 && totalPending > 0) {
+        } else if (totalDelivered > 0 && (totalPending > 0 || totalCancelled > 0)) {
+          status = 'Partial';
+        } else if (sortedItems.some(i => i.status === 'Partial')) {
           status = 'Partial';
         } else if (sortedItems.some(i => i.status === 'Confirmed')) {
           status = 'Confirmed';
@@ -2616,6 +2626,18 @@ export default function SalesPage() {
                           >
                             <MessageCircle className="h-4 w-4" />
                           </Button>
+                          {group.status !== 'Cancelled' && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-8 w-8 text-amber-600 hover:text-amber-700 hover:bg-amber-50"
+                              onClick={() => setCancelOrderTarget(group)}
+                              aria-label={`Cancel Order ${group.orderNo}`}
+                              title="Cancel Order (cancels all associated CH and P challans)"
+                            >
+                              <Ban className="h-4 w-4" />
+                            </Button>
+                          )}
                           <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:bg-red-50" onClick={() => handleDelete(group)} title="Delete Sale Order">
                             <Trash2 className="h-4 w-4" />
                           </Button>
@@ -2698,6 +2720,19 @@ export default function SalesPage() {
           </CardContent></Card>
         </TabsContent>
       </Tabs>
+
+      <CancelOrderDialog
+        open={Boolean(cancelOrderTarget)}
+        targetOrderRef={cancelOrderTarget ? cancelOrderTarget.orderNo || cancelOrderTarget.id : null}
+        orderNoLabel={cancelOrderTarget?.orderNo || ""}
+        customerLabel={cancelOrderTarget?.customer || ""}
+        onOpenChange={(open) => {
+          if (!open) setCancelOrderTarget(null);
+        }}
+        onCancelled={async () => {
+          await Promise.all([refreshSales(), refreshChallans(), refreshBatches()]);
+        }}
+      />
     </div>
   );
 }

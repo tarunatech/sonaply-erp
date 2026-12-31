@@ -5,12 +5,25 @@ const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 const db = require("./db");
 const { ensureAuditLogsTable, resolveActor, logAudit } = require("./auditLogger");
+const {
+  getIstDateString,
+  isBatchSpecified,
+  normalizeStockCategory,
+  recordStockMovement,
+  resolveNegativeStock,
+  deductStock,
+  restoreStock,
+} = require("./stockService");
+const {
+  previewOpeningStockImport,
+  executeOpeningStockImport,
+} = require("./openingStockImportService");
 
 const app = express();
 app.set("trust proxy", 1);
 app.use(compression());
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 ensureAuditLogsTable().catch((err) => {
   console.error("Audit logs table initialization failed:", err.message);
@@ -50,11 +63,39 @@ async function ensureChallanCancelColumns() {
   await db.query(
     "ALTER TABLE challans ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
   );
+  await db.query(
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS cancelled_qty INTEGER NOT NULL DEFAULT 0",
+  );
 }
 
 ensureChallanCancelColumns().catch((err) => {
   console.error("Challan column initialization failed:", err.message);
 });
+
+async function ensureStockMovementsSchema() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      movement_type TEXT NOT NULL CHECK (movement_type IN ('IN', 'OUT')),
+      source_type TEXT NOT NULL,
+      source_id TEXT,
+      idempotency_key TEXT UNIQUE,
+      product_id UUID REFERENCES products(id),
+      batch_id UUID NOT NULL REFERENCES batches(id),
+      stock_category TEXT NOT NULL DEFAULT 'Available' CHECK (stock_category IN ('Available', 'Display', 'Damage', 'Hold')),
+      quantity INTEGER NOT NULL CHECK (quantity > 0),
+      balance_before INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      effective_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      notes TEXT,
+      actor_id TEXT,
+      actor_name TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+ensureStockMovementsSchema().catch(() => {});
 
 async function ensureSaleDamageColumns() {
   await db.query(
@@ -168,121 +209,110 @@ cleanupZeroQtyChallans().catch(() => {});
 
 async function reconcilePendingChallans() {
   try {
-    // 1. Delete duplicate P- draft challans for the same sales_id (across Pending and Confirmed statuses)
-    const duplicateP = await db.query(`
-      SELECT sales_id, COUNT(*) as cnt
+    // Only consider sales with uncancelled P- drafts or active CH- allocations;
+    // never alter or delete historical is_cancelled = TRUE records or Confirmed P- challans.
+    const candidateSalesRes = await db.query(`
+      SELECT DISTINCT sales_id
       FROM challans
-      WHERE challan_no LIKE 'P-%' AND status != 'Delivered' AND is_cancelled = FALSE AND sales_id IS NOT NULL
-      GROUP BY sales_id
-      HAVING COUNT(*) > 1
+      WHERE sales_id IS NOT NULL
+        AND is_cancelled = FALSE
+        AND status != 'Cancelled'
+        AND status != 'Delivered'
+        AND challan_no LIKE 'P-%'
     `);
-    for (const row of duplicateP.rows) {
-      const pRows = await db.query(
-        "SELECT id, status, quantity FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%' AND status != 'Delivered' AND is_cancelled = FALSE ORDER BY (CASE WHEN status = 'Confirmed' THEN 0 ELSE 1 END), updated_at DESC, id ASC",
-        [row.sales_id],
-      );
-      if (pRows.rows.length > 0) {
-        const primaryP = pRows.rows[0];
-        // Fetch current sale to calculate correct pending shortage
-        const sRes = await db.query("SELECT * FROM sales WHERE id = $1", [row.sales_id]);
-        if (sRes.rows.length > 0) {
-          const sale = sRes.rows[0];
-          const salePending = Number(
-            sale.pending_qty !== undefined
-              ? sale.pending_qty
-              : Number(sale.ordered_qty || 0) - Number(sale.delivered_qty || 0),
-          );
-          if (salePending > 0) {
-            await db.query(
-              "UPDATE challans SET quantity = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-              [salePending, primaryP.id],
-            );
-          }
-          if (primaryP.status === "Confirmed" && sale.status === "Pending") {
-            await db.query(
-              "UPDATE sales SET status = 'Confirmed', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-              [sale.id],
-            );
-          }
-        }
-        for (let i = 1; i < pRows.rows.length; i++) {
-          await db.query("DELETE FROM challans WHERE id = $1", [
-            pRows.rows[i].id,
-          ]);
-        }
-      }
-    }
 
-    // 2. Clean up any P- challans (both Pending and Confirmed) if an active CH- challan already exists and covers the sale
-    const activeCHs = await db.query(`
-      SELECT sales_id, SUM(quantity) as ch_sum 
-      FROM challans 
-      WHERE (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE AND status != 'Delivered'
-      GROUP BY sales_id
-    `);
-    for (const chRow of activeCHs.rows) {
-      const saleRes = await db.query("SELECT * FROM sales WHERE id = $1", [
-        chRow.sales_id,
-      ]);
-      if (saleRes.rows.length > 0) {
+    for (const { sales_id: salesId } of candidateSalesRes.rows) {
+      await db.withTransaction(async (client) => {
+        const saleRes = await client.query(
+          "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+          [salesId],
+        );
+        if (saleRes.rows.length === 0) return;
         const sale = saleRes.rows[0];
-        const salePending = Number(
-          sale.pending_qty !== undefined
-            ? sale.pending_qty
-            : Number(sale.ordered_qty || 0) - Number(sale.delivered_qty || 0),
+        if (sale.status === "Cancelled") return;
+
+        // Lock active (uncancelled) challans for this sale
+        const chRowsRes = await client.query(
+          `SELECT * FROM challans
+           WHERE sales_id = $1 AND is_cancelled = FALSE AND status != 'Cancelled'
+           ORDER BY created_at ASC, id ASC FOR UPDATE`,
+          [salesId],
         );
-        const expectedShortage = Math.max(
-          0,
-          salePending - Number(chRow.ch_sum || 0),
+        const activeRows = chRowsRes.rows;
+
+        const draftPendingPRows = activeRows.filter(
+          (c) =>
+            String(c.challan_no || "").startsWith("P-") &&
+            c.status === "Pending",
         );
+        if (draftPendingPRows.length === 0) return;
+
+        // Active non-delivered allocations (CH- rows plus Confirmed P- rows)
+        const allocatedQty = activeRows
+          .filter(
+            (c) =>
+              c.status !== "Delivered" &&
+              (String(c.challan_no || "").startsWith("CH") ||
+                (String(c.challan_no || "").startsWith("P-") &&
+                  c.status === "Confirmed")),
+          )
+          .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
+
+        const origOrdered = Number(sale.ordered_qty || 0);
+        const cancelledQty = Number(sale.cancelled_qty || 0);
+        const deliveredQty = activeRows
+          .filter((c) => c.status === "Delivered")
+          .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
+
+        const salePending =
+          sale.pending_qty !== undefined && sale.pending_qty !== null
+            ? Math.max(
+                0,
+                Math.min(
+                  Number(sale.pending_qty || 0),
+                  Math.max(0, origOrdered - deliveredQty - cancelledQty),
+                ),
+              )
+            : Math.max(0, origOrdered - deliveredQty - cancelledQty);
+
+        const expectedShortage = Math.max(0, salePending - allocatedQty);
+
         if (expectedShortage === 0) {
-          await db.query(
-            "DELETE FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%' AND status != 'Delivered'",
-            [chRow.sales_id],
+          // Order is fully covered by active CH-/Confirmed/Delivered challans; remove only Pending P- drafts
+          const draftIds = draftPendingPRows.map((d) => d.id);
+          await client.query(
+            `DELETE FROM challans
+             WHERE id = ANY($1::uuid[])
+               AND status = 'Pending'
+               AND is_cancelled = FALSE
+               AND challan_no LIKE 'P-%'`,
+            [draftIds],
           );
-        } else {
-          await db.query(
-            "UPDATE challans SET quantity = $1 WHERE sales_id = $2 AND challan_no LIKE 'P-%' AND status = 'Pending' AND is_cancelled = FALSE",
-            [expectedShortage, chRow.sales_id],
+          return;
+        }
+
+        // Keep earliest active Pending P- draft synchronized to expectedShortage; remove duplicate Pending drafts only
+        const primaryDraft = draftPendingPRows[0];
+        if (Number(primaryDraft.quantity || 0) !== expectedShortage) {
+          await client.query(
+            `UPDATE challans
+             SET quantity = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2 AND status = 'Pending' AND is_cancelled = FALSE`,
+            [expectedShortage, primaryDraft.id],
           );
         }
-      }
-    }
-
-    // 3. Ensure each active P- draft challan's quantity equals (sale.pending_qty - active_CH_qty)
-    const pendingChallans = await db.query(`
-      SELECT c.id, c.sales_id, c.quantity as p_qty, s.ordered_qty, s.delivered_qty, s.pending_qty
-      FROM challans c
-      JOIN sales s ON c.sales_id = s.id
-      WHERE c.challan_no LIKE 'P-%' AND c.status = 'Pending' AND c.is_cancelled = FALSE
-    `);
-
-    for (const pc of pendingChallans.rows) {
-      const chRes = await db.query(
-        `
-        SELECT COALESCE(SUM(quantity), 0) as ch_sum
-        FROM challans
-        WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%' OR status = 'Confirmed') AND status != 'Delivered' AND is_cancelled = FALSE
-      `,
-        [pc.sales_id],
-      );
-      const chSum = Number(chRes.rows[0].ch_sum || 0);
-      const salePending = Number(
-        pc.pending_qty !== undefined
-          ? pc.pending_qty
-          : Number(pc.ordered_qty || 0) - Number(pc.delivered_qty || 0),
-      );
-      const expectedShortage = Math.max(0, salePending - chSum);
-
-      if (expectedShortage === 0) {
-        // Order is fully covered by CH challan, delete the redundant P- draft challan
-        await db.query("DELETE FROM challans WHERE id = $1", [pc.id]);
-      } else if (Number(pc.p_qty) !== expectedShortage) {
-        await db.query("UPDATE challans SET quantity = $1 WHERE id = $2", [
-          expectedShortage,
-          pc.id,
-        ]);
-      }
+        if (draftPendingPRows.length > 1) {
+          const extraDraftIds = draftPendingPRows.slice(1).map((d) => d.id);
+          await client.query(
+            `DELETE FROM challans
+             WHERE id = ANY($1::uuid[])
+               AND status = 'Pending'
+               AND is_cancelled = FALSE
+               AND challan_no LIKE 'P-%'`,
+            [extraDraftIds],
+          );
+        }
+      });
     }
   } catch (err) {
     console.error("Error in reconcilePendingChallans:", err.message);
@@ -378,11 +408,16 @@ const deliveryTimestampSql = "CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'";
 
 // --- Auth Routes ---
 app.post("/api/login", async (req, res) => {
-  const { email, password } = req.body;
+  const email = req.body?.email ? String(req.body.email).trim() : "";
+  const password = req.body?.password !== undefined && req.body?.password !== null ? String(req.body.password) : "";
+  if (!email || !password) {
+    return res.status(400).json({ error: "Email and password are required" });
+  }
   try {
-    const result = await db.query("SELECT * FROM users WHERE email = $1", [
-      email,
-    ]);
+    const result = await db.query(
+      "SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER($1)",
+      [email],
+    );
     const user = result.rows[0];
     if (user && user.password === password) {
       await logAudit(req, {
@@ -390,13 +425,14 @@ app.post("/api/login", async (req, res) => {
         action: "LOGIN",
         entityType: "user",
         entityId: user.id,
-        entityName: user.email || user.username,
-        summary: `User ${user.email || user.username} logged in`,
-        actor: { id: user.id, email: user.email, username: user.username, role: user.role },
+        entityName: user.email || user.name,
+        summary: `User ${user.email || user.name} logged in`,
+        actor: { id: user.id, email: user.email, username: user.name, role: user.role },
       });
       res.json({
         id: user.id,
-        username: user.username,
+        name: user.name,
+        username: user.name,
         email: user.email,
         role: user.role,
       });
@@ -597,10 +633,15 @@ app.get("/api/products", async (req, res) => {
 
 app.post("/api/products", async (req, res) => {
   const { name, category, size, barcode } = req.body;
+  const cleanName = name ? String(name).trim() : "";
+  const cleanCategory = category ? String(category).trim() : "";
+  if (!cleanName || !cleanCategory) {
+    return res.status(400).json({ error: "Product name and category are required" });
+  }
   try {
     const result = await db.query(
       "INSERT INTO products (name, category, size, barcode) VALUES ($1, $2, $3, $4) RETURNING *",
-      [name, category, size, barcode],
+      [cleanName, cleanCategory, size, barcode],
     );
     await logAudit(req, {
       module: "products",
@@ -691,6 +732,36 @@ app.get("/api/batches", async (req, res) => {
         ? finalSoldStartDate
         : null;
     const isPeriodFilter = Boolean(finalSoldStartDate && finalSoldEndDate);
+    const hasAllocTable = await hasReturnAllocationsTable(db);
+    const hasCancelCols = await hasReturnCancellationColumns(db);
+    const activeSrFilter = hasCancelCols ? `AND COALESCE(sr.status, 'Active') != 'Cancelled'` : ``;
+    const activePlainSrFilter = hasCancelCols ? `AND COALESCE(status, 'Active') != 'Cancelled'` : ``;
+    const indepReturnJoin = hasAllocTable
+      ? `
+      LEFT JOIN (
+        SELECT
+          sr.batch_id,
+          COALESCE(SUM(GREATEST(0, sr.quantity - COALESCE(sra.allocated_qty, 0))), 0)::int AS independent_returned_qty
+        FROM sales_returns sr
+        LEFT JOIN (
+          SELECT sales_return_id, COALESCE(SUM(allocated_qty), 0)::int AS allocated_qty
+          FROM sales_return_allocations
+          GROUP BY sales_return_id
+        ) sra ON sra.sales_return_id = sr.id
+        WHERE sr.return_type = 'independent' AND sr.batch_id IS NOT NULL ${activeSrFilter}
+        GROUP BY sr.batch_id
+      ) ir ON ir.batch_id = batches.id
+    `
+      : `
+      LEFT JOIN (
+        SELECT
+          batch_id,
+          COALESCE(SUM(quantity), 0)::int AS independent_returned_qty
+        FROM sales_returns
+        WHERE return_type = 'independent' AND batch_id IS NOT NULL ${activePlainSrFilter}
+        GROUP BY batch_id
+      ) ir ON ir.batch_id = batches.id
+    `;
 
     if (!page) {
       const nonPageConditions = [];
@@ -783,7 +854,7 @@ app.get("/api/batches", async (req, res) => {
           ? `WHERE ${nonPageConditions.join(" AND ")}`
           : "";
       const result = await db.query(
-        `SELECT * FROM batches ${whereStr} ORDER BY date DESC, id DESC`,
+        `SELECT batches.*, COALESCE(ir.independent_returned_qty, 0)::int as independent_returned_qty FROM batches ${indepReturnJoin} ${whereStr} ORDER BY batches.date DESC, batches.id DESC`,
         nonPageValues,
       );
       return res.json(result.rows);
@@ -796,8 +867,9 @@ app.get("/api/batches", async (req, res) => {
     const conditions = [];
     const values = [];
 
-    let joinClause = "";
-    let selectFields = "batches.*";
+    let joinClause = indepReturnJoin;
+    let selectFields =
+      "batches.*, COALESCE(ir.independent_returned_qty, 0)::int as independent_returned_qty";
     if (isPeriodFilter) {
       values.push(finalSoldStartDate);
       const sStartIdx = values.length;
@@ -836,9 +908,10 @@ app.get("/api/batches", async (req, res) => {
           GROUP BY LOWER(TRIM(s.product)), LOWER(TRIM(COALESCE(s.batch_no, '0')))
         ) ps ON LOWER(TRIM(batches.product_name)) = ps.s_product 
             AND LOWER(TRIM(COALESCE(batches.batch_number, '0'))) = ps.s_batch
+        ${indepReturnJoin}
       `;
       selectFields =
-        "batches.*, COALESCE(ps.period_sold_qty, 0) as period_sold_qty, ps.period_sales_count, ps.period_sales_details";
+        "batches.*, COALESCE(ir.independent_returned_qty, 0)::int as independent_returned_qty, COALESCE(ps.period_sold_qty, 0) as period_sold_qty, ps.period_sales_count, ps.period_sales_details";
     }
 
     // Global category filter
@@ -879,7 +952,7 @@ app.get("/api/batches", async (req, res) => {
     // 3. Sold quantity filter
     const soldFormula = isPeriodFilter
       ? "COALESCE(ps.period_sold_qty, 0)"
-      : "GREATEST(0, batches.quantity - batches.available_qty - COALESCE(batches.display_qty, 0) - COALESCE(batches.damage_qty, 0) - COALESCE(batches.hold_qty, 0))";
+      : "GREATEST(0, batches.quantity + COALESCE(ir.independent_returned_qty, 0) - batches.available_qty - COALESCE(batches.display_qty, 0) - COALESCE(batches.damage_qty, 0) - COALESCE(batches.hold_qty, 0))";
     if (soldType === ">0") {
       conditions.push(`${soldFormula} > 0`);
     } else if (soldType === "=0") {
@@ -1075,12 +1148,13 @@ app.get("/api/batches", async (req, res) => {
       const overallStatsQuery = await db.query(
         `
         SELECT 
-          COALESCE(SUM(GREATEST(0, batches.quantity - batches.available_qty - COALESCE(batches.display_qty, 0) - COALESCE(batches.damage_qty, 0) - COALESCE(batches.hold_qty, 0))), 0) as total_sales,
+          COALESCE(SUM(GREATEST(0, batches.quantity + COALESCE(ir.independent_returned_qty, 0) - batches.available_qty - COALESCE(batches.display_qty, 0) - COALESCE(batches.damage_qty, 0) - COALESCE(batches.hold_qty, 0))), 0) as total_sales,
           COALESCE(SUM(batches.available_qty), 0) as available_stock,
           COALESCE(SUM(batches.hold_qty), 0) as total_hold,
           COALESCE(SUM(batches.display_qty), 0) as total_display,
           COALESCE(SUM(batches.damage_qty), 0) as total_damage
         FROM batches
+        ${joinClause}
         ${whereClause}
       `,
         values,
@@ -1178,6 +1252,50 @@ app.get("/api/batches", async (req, res) => {
   }
 });
 
+app.post("/api/opening-stock/preview", async (req, res) => {
+  try {
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const preview = await previewOpeningStockImport(db, rows);
+    res.json(preview);
+  } catch (err) {
+    console.error("POST /api/opening-stock/preview error:", err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post("/api/opening-stock/import", async (req, res) => {
+  try {
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const actor = resolveActor(req);
+    const result = await executeOpeningStockImport(db, rows, actor);
+
+    await logAudit(req, {
+      module: "stock",
+      action: "IMPORT",
+      entityType: "opening_stock_import",
+      entityName: "Opening Stock Excel Import",
+      summary: `Imported opening stock for ${result.totalProducts} product(s), ${result.totalBatches} batch(es) (Total Qty: ${result.totals.totalQty})`,
+      newData: {
+        totalProducts: result.totalProducts,
+        totalBatches: result.totalBatches,
+        totals: result.totals,
+        totalsByCategory: result.totalsByCategory,
+      },
+    });
+
+    res.json(result);
+  } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("POST /api/opening-stock/import error:", err);
+    }
+    res.status(err.statusCode || 500).json({
+      error: err.message,
+      validationErrors: err.validationErrors || [],
+      conflicts: err.conflicts || [],
+    });
+  }
+});
+
 app.post("/api/batches", async (req, res) => {
   const {
     product_id,
@@ -1211,6 +1329,11 @@ app.post("/api/batches", async (req, res) => {
     batch_number && String(batch_number).trim()
       ? String(batch_number).trim()
       : "0";
+  const cleanProductName = product_name ? String(product_name).trim() : "";
+  const cleanCategory = category ? String(category).trim() : "";
+  if (!cleanProductName || !cleanCategory) {
+    return res.status(400).json({ error: "Product name and category are required" });
+  }
   try {
     const createdBatch = await db.withTransaction(async (client) => {
       let resolvedProductId =
@@ -1247,7 +1370,33 @@ app.post("/api/batches", async (req, res) => {
           batchStatus,
         ],
       );
-      return result.rows[0];
+      const created = result.rows[0];
+      const actor = resolveActor(req);
+      const initBuckets = [
+        { cat: "Available", qty: Number(created.available_qty || 0) },
+        { cat: "Display", qty: Number(created.display_qty || 0) },
+        { cat: "Damage", qty: Number(created.damage_qty || 0) },
+      ];
+      for (const bucket of initBuckets) {
+        if (bucket.qty > 0) {
+          await recordStockMovement(client, {
+            movementType: "IN",
+            sourceType: "batch_initial",
+            sourceId: created.id,
+            idempotencyKey: `batch_initial:${created.id}:${bucket.cat}`,
+            productId: created.product_id || null,
+            batchId: created.id,
+            stockCategory: bucket.cat,
+            quantity: bucket.qty,
+            balanceBefore: 0,
+            balanceAfter: bucket.qty,
+            effectiveDate: created.date || null,
+            notes: `Initial batch ${created.batch_number || "0"}`,
+            actor,
+          });
+        }
+      }
+      return created;
     });
 
     await logAudit(req, {
@@ -1378,6 +1527,20 @@ app.put("/api/batches/:id", async (req, res) => {
         for (const k of qtyKeys) {
           delete fields[k];
         }
+      } else {
+        // Keep batches.quantity synchronized when manual non-hold buckets are adjusted via API without sending quantity,
+        // matching StockList/StockEntry and allowing ledgerService Branch 3 to subtract net manual_adjustment accurately.
+        const nonHoldCols = ["available_qty", "display_qty", "damage_qty"];
+        const nonHoldDelta = nonHoldCols.reduce(
+          (sum, col) =>
+            fields[col] !== undefined
+              ? sum + (Number(fields[col] || 0) - Number(oldBatch[col] || 0))
+              : sum,
+          0,
+        );
+        if (fields.quantity === undefined && nonHoldDelta !== 0) {
+          fields.quantity = Number(oldBatch.quantity || 0) + nonHoldDelta;
+        }
       }
 
       if (Object.keys(fields).length === 0) {
@@ -1393,6 +1556,35 @@ app.put("/api/batches/:id", async (req, res) => {
         [...values, id],
       );
       const updatedBatch = result.rows[0];
+
+      if (stockChanged) {
+        const manualBuckets = [
+          { col: "available_qty", cat: "Available" },
+          { col: "display_qty", cat: "Display" },
+          { col: "damage_qty", cat: "Damage" },
+          { col: "hold_qty", cat: "Hold" },
+        ];
+        for (const { col, cat } of manualBuckets) {
+          const beforeVal = Number(oldBatch[col] || 0);
+          const afterVal = Number(updatedBatch[col] || 0);
+          const delta = afterVal - beforeVal;
+          if (delta !== 0) {
+            await recordStockMovement(client, {
+              movementType: delta > 0 ? "IN" : "OUT",
+              sourceType: "manual_adjustment",
+              sourceId: updatedBatch.id,
+              productId: updatedBatch.product_id || null,
+              batchId: updatedBatch.id,
+              stockCategory: cat,
+              quantity: Math.abs(delta),
+              balanceBefore: beforeVal,
+              balanceAfter: afterVal,
+              notes: `Manual batch adjustment on ${updatedBatch.batch_number || "0"}`,
+              actor,
+            });
+          }
+        }
+      }
 
       if (isRenamed) {
         const notifyProductId =
@@ -1507,7 +1699,20 @@ app.put("/api/batches/:id", async (req, res) => {
 
 app.delete("/api/batches/:id", async (req, res) => {
   const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return res.status(404).json({ error: "Batch not found" });
+  }
   try {
+    const mvCheck = await db.query(
+      "SELECT 1 FROM stock_movements WHERE batch_id = $1 LIMIT 1",
+      [id],
+    );
+    if (mvCheck.rows.length > 0) {
+      return res.status(409).json({
+        error:
+          "Cannot delete batch because historical stock movements exist for this batch.",
+      });
+    }
     const deletedRes = await db.query(
       "DELETE FROM batches WHERE id = $1 RETURNING *",
       [id],
@@ -1526,6 +1731,12 @@ app.delete("/api/batches/:id", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (err.code === "23503") {
+      return res.status(409).json({
+        error:
+          "Cannot delete batch because related transactions or historical stock movements reference it.",
+      });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -1627,11 +1838,20 @@ app.post("/api/purchases", async (req, res) => {
     batch_number && String(batch_number).trim()
       ? String(batch_number).trim()
       : "0";
+  const cleanSupplierName = supplier_name ? String(supplier_name).trim() : "";
+  const cleanProductName = product_name ? String(product_name).trim() : "";
+  const parsedPurchaseQty = Number(quantity);
+  if (!cleanSupplierName || !cleanProductName) {
+    return res.status(400).json({ error: "Supplier name and product name are required" });
+  }
+  if (!Number.isInteger(parsedPurchaseQty) || parsedPurchaseQty <= 0) {
+    return res.status(400).json({ error: "Purchase quantity must be a positive whole number" });
+  }
   const finalRate = rate !== undefined && rate !== null ? rate : 0;
   const finalTotalAmount =
     total_amount !== undefined && total_amount !== null
       ? total_amount
-      : Number(finalRate) * Number(quantity || 0);
+      : Number(finalRate) * parsedPurchaseQty;
   try {
     const createdPurchase = await db.withTransaction(async (client) => {
       const resolvedProductId = await resolveProductId(
@@ -1654,18 +1874,31 @@ app.post("/api/purchases", async (req, res) => {
         [product_name, finalBatchNumber, resolvedProductId],
       );
 
+      const actor = resolveActor(req);
       let resolvedBatchId = null;
+      let movementBatchId = null;
+      let movementBalanceBefore = 0;
+
       if (existingBatchRes.rows.length === 1) {
         resolvedBatchId = existingBatchRes.rows[0].id;
+        movementBatchId = resolvedBatchId;
+        const bRow = (
+          await client.query("SELECT id, available_qty FROM batches WHERE id = $1 FOR UPDATE", [resolvedBatchId])
+        ).rows[0];
+        movementBalanceBefore = Number(bRow?.available_qty || 0);
         await client.query(
           "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
           [quantity, resolvedBatchId],
         );
       } else if (existingBatchRes.rows.length > 1) {
-        // Multiple lots share the same batch number: update latest lot for stock, leave batch_id null if ambiguous
+        movementBatchId = existingBatchRes.rows[0].id;
+        const bRow = (
+          await client.query("SELECT id, available_qty FROM batches WHERE id = $1 FOR UPDATE", [movementBatchId])
+        ).rows[0];
+        movementBalanceBefore = Number(bRow?.available_qty || 0);
         await client.query(
           "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
-          [quantity, existingBatchRes.rows[0].id],
+          [quantity, movementBatchId],
         );
       } else {
         // Create new batch if it doesn't exist
@@ -1684,6 +1917,8 @@ app.post("/api/purchases", async (req, res) => {
           ],
         );
         resolvedBatchId = newBatchInsert.rows[0]?.id || null;
+        movementBatchId = resolvedBatchId;
+        movementBalanceBefore = 0;
       }
 
       const result = await client.query(
@@ -1704,8 +1939,30 @@ app.post("/api/purchases", async (req, res) => {
         ],
       );
 
+      if (movementBatchId && Number(quantity || 0) > 0) {
+        await recordStockMovement(client, {
+          movementType: "IN",
+          sourceType: "purchase",
+          sourceId: result.rows[0].id,
+          idempotencyKey: `purchase:${result.rows[0].id}:${movementBatchId}`,
+          productId: resolvedProductId,
+          batchId: movementBatchId,
+          stockCategory: "Available",
+          quantity: Number(quantity || 0),
+          balanceBefore: movementBalanceBefore,
+          balanceAfter: movementBalanceBefore + Number(quantity || 0),
+          effectiveDate: date || null,
+          notes: `Purchase from ${supplier_name || "Supplier"}`,
+          actor,
+        });
+      }
+
       // Resolve any negative stock across batches of this product
-      await resolveNegativeStock(product_name, client);
+      await resolveNegativeStock(product_name, client, {
+        sourceId: result.rows[0].id,
+        effectiveDate: date || null,
+        actor,
+      });
 
       return result.rows[0];
     });
@@ -1785,27 +2042,47 @@ app.put("/api/purchases/:id", async (req, res) => {
         supplierChanged ||
         dateChanged
       ) {
+        const purchaseActor = resolveActor(req);
         // 1. Revert old stock addition preferring permanent batch_id when available
+        let oldBatchToRevert = null;
         if (oldPurchase.batch_id) {
-          await client.query(
-            "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
-            [oldPurchase.quantity, oldPurchase.batch_id],
+          const bRes = await client.query(
+            "SELECT id, product_id, available_qty FROM batches WHERE id = $1 FOR UPDATE",
+            [oldPurchase.batch_id],
           );
+          oldBatchToRevert = bRes.rows[0] || null;
         } else if (oldPurchase.product_name) {
           const oldBatchNo =
             oldPurchase.batch_number && String(oldPurchase.batch_number).trim()
               ? String(oldPurchase.batch_number).trim()
               : "0";
           const oldBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+            "SELECT id, product_id, available_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1 FOR UPDATE",
             [oldPurchase.product_name, oldBatchNo],
           );
-          if (oldBatchRes.rows.length > 0) {
-            await client.query(
-              "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
-              [oldPurchase.quantity, oldBatchRes.rows[0].id],
-            );
-          }
+          oldBatchToRevert = oldBatchRes.rows[0] || null;
+        }
+        if (oldBatchToRevert && Number(oldPurchase.quantity || 0) > 0) {
+          const beforeVal = Number(oldBatchToRevert.available_qty || 0);
+          const decQty = Number(oldPurchase.quantity || 0);
+          await client.query(
+            "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
+            [decQty, oldBatchToRevert.id],
+          );
+          await recordStockMovement(client, {
+            movementType: "OUT",
+            sourceType: "purchase_edit_revert",
+            sourceId: id,
+            productId: oldBatchToRevert.product_id || oldPurchase.product_id || null,
+            batchId: oldBatchToRevert.id,
+            stockCategory: "Available",
+            quantity: decQty,
+            balanceBefore: beforeVal,
+            balanceAfter: beforeVal - decQty,
+            effectiveDate: oldPurchase.date || null,
+            notes: `Reverted purchase ${id} prior to update`,
+            actor: purchaseActor,
+          });
         }
 
         // 2. Apply new stock addition and resolve permanent IDs
@@ -1820,28 +2097,60 @@ app.put("/api/purchases/:id", async (req, res) => {
           const finalNewBatch =
             newBatch && String(newBatch).trim() ? String(newBatch).trim() : "0";
           const newBatchRes = await client.query(
-            `SELECT id FROM batches
+            `SELECT id, available_qty FROM batches
              WHERE (
                ($3::uuid IS NOT NULL AND product_id = $3::uuid)
                OR LOWER(TRIM(product_name)) = LOWER(TRIM($1))
              )
              AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2))
-             ORDER BY date DESC, id DESC`,
+             ORDER BY date DESC, id DESC
+             FOR UPDATE`,
             [newProduct, finalNewBatch, updatedProductId],
           );
 
           if (newBatchRes.rows.length === 1) {
             updatedBatchId = newBatchRes.rows[0].id;
+            const beforeVal = Number(newBatchRes.rows[0].available_qty || 0);
             await client.query(
               "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
               [newQty, updatedBatchId],
             );
+            await recordStockMovement(client, {
+              movementType: "IN",
+              sourceType: "purchase_edit_add",
+              sourceId: id,
+              productId: updatedProductId,
+              batchId: updatedBatchId,
+              stockCategory: "Available",
+              quantity: newQty,
+              balanceBefore: beforeVal,
+              balanceAfter: beforeVal + newQty,
+              effectiveDate: newDate || null,
+              notes: `Updated purchase ${id}`,
+              actor: purchaseActor,
+            });
           } else if (newBatchRes.rows.length > 1) {
             updatedBatchId = null;
+            const targetLot = newBatchRes.rows[0];
+            const beforeVal = Number(targetLot.available_qty || 0);
             await client.query(
               "UPDATE batches SET available_qty = available_qty + $1, quantity = quantity + $1 WHERE id = $2",
-              [newQty, newBatchRes.rows[0].id],
+              [newQty, targetLot.id],
             );
+            await recordStockMovement(client, {
+              movementType: "IN",
+              sourceType: "purchase_edit_add",
+              sourceId: id,
+              productId: updatedProductId,
+              batchId: targetLot.id,
+              stockCategory: "Available",
+              quantity: newQty,
+              balanceBefore: beforeVal,
+              balanceAfter: beforeVal + newQty,
+              effectiveDate: newDate || null,
+              notes: `Updated purchase ${id}`,
+              actor: purchaseActor,
+            });
           } else {
             const insBatch = await client.query(
               `INSERT INTO batches 
@@ -1858,6 +2167,22 @@ app.put("/api/purchases/:id", async (req, res) => {
               ],
             );
             updatedBatchId = insBatch.rows[0]?.id || null;
+            if (updatedBatchId && newQty > 0) {
+              await recordStockMovement(client, {
+                movementType: "IN",
+                sourceType: "purchase_edit_add",
+                sourceId: id,
+                productId: updatedProductId,
+                batchId: updatedBatchId,
+                stockCategory: "Available",
+                quantity: newQty,
+                balanceBefore: 0,
+                balanceAfter: newQty,
+                effectiveDate: newDate || null,
+                notes: `Updated purchase ${id}`,
+                actor: purchaseActor,
+              });
+            }
           }
         }
       }
@@ -1908,40 +2233,58 @@ app.delete("/api/purchases/:id", async (req, res) => {
   try {
     let deletedPurchase = null;
     await db.withTransaction(async (client) => {
+      const delActor = resolveActor(req);
       const purchaseRes = await client.query(
-        "SELECT * FROM purchases WHERE id = $1",
+        "SELECT * FROM purchases WHERE id = $1 FOR UPDATE",
         [id],
       );
       if (purchaseRes.rows.length > 0) {
         const p = purchaseRes.rows[0];
         deletedPurchase = p;
-        if (p.product_name) {
+        let targetBatchRow = null;
+        if (p.batch_id) {
+          const byId = await client.query(
+            "SELECT id, product_id, available_qty FROM batches WHERE id = $1 FOR UPDATE",
+            [p.batch_id],
+          );
+          targetBatchRow = byId.rows[0] || null;
+        }
+        if (!targetBatchRow && p.product_name) {
           const batchNo =
             p.batch_number && String(p.batch_number).trim()
               ? String(p.batch_number).trim()
               : "0";
           const targetBatchRes = await client.query(
-            "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1",
+            "SELECT id, product_id, available_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2)) ORDER BY date DESC, id DESC LIMIT 1 FOR UPDATE",
             [p.product_name, batchNo],
           );
-          if (targetBatchRes.rows.length > 0) {
-            await client.query(
-              "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
-              [p.quantity, targetBatchRes.rows[0].id],
-            );
-          } else {
-            const anyBatchRes = await client.query(
-              "SELECT id FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) ORDER BY date DESC, id DESC LIMIT 1",
-              [p.product_name],
-            );
-            if (anyBatchRes.rows.length > 0) {
-              await client.query(
-                "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
-                [p.quantity, anyBatchRes.rows[0].id],
-              );
-            }
-          }
-          await resolveNegativeStock(p.product_name, client);
+          targetBatchRow = targetBatchRes.rows[0] || null;
+        }
+        if (targetBatchRow && Number(p.quantity || 0) > 0) {
+          const beforeVal = Number(targetBatchRow.available_qty || 0);
+          const decQty = Number(p.quantity || 0);
+          await client.query(
+            "UPDATE batches SET available_qty = available_qty - $1, quantity = quantity - $1 WHERE id = $2",
+            [decQty, targetBatchRow.id],
+          );
+          await recordStockMovement(client, {
+            movementType: "OUT",
+            sourceType: "purchase_delete_revert",
+            sourceId: id,
+            idempotencyKey: `purchase_delete:${id}:${targetBatchRow.id}`,
+            productId: targetBatchRow.product_id || p.product_id || null,
+            batchId: targetBatchRow.id,
+            stockCategory: "Available",
+            quantity: decQty,
+            balanceBefore: beforeVal,
+            balanceAfter: beforeVal - decQty,
+            effectiveDate: p.date || null,
+            notes: `Deleted purchase ${id}`,
+            actor: delActor,
+          });
+        }
+        if (p.product_name) {
+          await resolveNegativeStock(p.product_name, client, { sourceId: id, actor: delActor });
         }
         await client.query("DELETE FROM purchases WHERE id = $1", [id]);
       }
@@ -1991,225 +2334,7 @@ async function getNextChallanNumber(prefix = "CH-", client = null) {
   return `${prefix}${String(nextNum).padStart(4, "0")}`;
 }
 
-// --- Helpers for Stock Deduction and Restoration ---
-function isBatchSpecified(b) {
-  if (b === undefined || b === null) return false;
-  const str = String(b).trim();
-  if (
-    str === "" ||
-    str.toLowerCase() === "null" ||
-    str.toLowerCase() === "undefined"
-  )
-    return false;
-  return true;
-}
-
-async function deductStock(
-  productName,
-  batchNo,
-  quantityToDeduct,
-  stockCategory,
-  client = null,
-) {
-  const q = client || db;
-  const qty = Number(quantityToDeduct || 0);
-  const cleanProduct = (productName || "").trim();
-  const specified = isBatchSpecified(batchNo);
-  const cleanBatch = specified ? String(batchNo).trim() : null;
-
-  if (qty <= 0 || !cleanProduct) return cleanBatch;
-
-  let updateCol = "available_qty";
-  if (stockCategory === "Damage") updateCol = "damage_qty";
-  else if (stockCategory === "Display") updateCol = "display_qty";
-
-  // 1. Try to find batches matching product and batch (if specified)
-  let bQuery = `SELECT id, batch_number, "${updateCol}" FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`;
-  let bParams = [cleanProduct];
-  if (specified) {
-    bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
-    bParams.push(cleanBatch);
-  }
-  bQuery += " ORDER BY date ASC, id ASC";
-
-  const batchesResult = await q.query(bQuery, bParams);
-
-  // If no matching batches exist, fail safely without creating unintended rows or phantom batches
-  if (batchesResult.rows.length === 0) {
-    if (specified) {
-      const err = new Error(
-        `Batch "${cleanBatch}" does not exist for product "${cleanProduct}".`,
-      );
-      err.statusCode = 400;
-      throw err;
-    } else {
-      const err = new Error(
-        `No stock batches found for product "${cleanProduct}".`,
-      );
-      err.statusCode = 400;
-      throw err;
-    }
-  }
-
-  let remainingToSell = qty;
-  let lastBatchNo = cleanBatch;
-
-  for (const b of batchesResult.rows) {
-    if (remainingToSell <= 0) break;
-    const availableInBatch = Number(b[updateCol] || 0);
-    const canDeduct = Math.min(remainingToSell, availableInBatch);
-    if (canDeduct > 0) {
-      await q.query(
-        `UPDATE batches SET "${updateCol}" = "${updateCol}" - $1 WHERE id = $2`,
-        [canDeduct, b.id],
-      );
-      remainingToSell -= canDeduct;
-    }
-    lastBatchNo = b.batch_number;
-  }
-
-  // If remaining > 0 (insufficient stock), deduct from the first matching batch without stealing from other batches
-  if (remainingToSell > 0) {
-    const existingBatch = batchesResult.rows[0];
-    if (existingBatch) {
-      await q.query(
-        `UPDATE batches SET "${updateCol}" = "${updateCol}" - $1 WHERE id = $2`,
-        [remainingToSell, existingBatch.id],
-      );
-      lastBatchNo = existingBatch.batch_number;
-    }
-  }
-
-  return lastBatchNo || cleanBatch || null;
-}
-
-async function restoreStock(
-  productName,
-  batchNo,
-  quantityToRestore,
-  stockCategory,
-  client = null,
-) {
-  const q = client || db;
-  const qty = Number(quantityToRestore || 0);
-  const cleanProduct = (productName || "").trim();
-  const cleanBatch = (batchNo || "0").trim();
-  if (qty <= 0 || !cleanProduct) return;
-
-  let updateCol = "available_qty";
-  if (stockCategory === "Damage") updateCol = "damage_qty";
-  else if (stockCategory === "Display") updateCol = "display_qty";
-
-  // Find all batches matching product and batch number
-  let checkBatch = await q.query(
-    `SELECT id, quantity, "${updateCol}" FROM batches 
-     WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) 
-       AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM(COALESCE(NULLIF($2, ''), '0')))
-     ORDER BY date ASC, id ASC`,
-    [cleanProduct, cleanBatch],
-  );
-
-  if (checkBatch.rows.length === 1) {
-    // Exactly one matching batch lot: update directly by ID
-    await q.query(
-      `UPDATE batches SET "${updateCol}" = "${updateCol}" + $1 WHERE id = $2`,
-      [qty, checkBatch.rows[0].id],
-    );
-    await resolveNegativeStock(cleanProduct, client);
-  } else if (checkBatch.rows.length > 1) {
-    // Multiple lots share the same batch number: allocate to depleted lots in reverse date order
-    let remainingToRestore = qty;
-    const reversedLots = [...checkBatch.rows].reverse();
-    for (const b of reversedLots) {
-      if (remainingToRestore <= 0) break;
-      const initialQty = Number(b.quantity || 0);
-      const currentQty = Number(b[updateCol] || 0);
-      const deficit = Math.max(0, initialQty - currentQty);
-      if (deficit > 0) {
-        const canRestore = Math.min(remainingToRestore, deficit);
-        await q.query(
-          `UPDATE batches SET "${updateCol}" = "${updateCol}" + $1 WHERE id = $2`,
-          [canRestore, b.id],
-        );
-        remainingToRestore -= canRestore;
-      }
-    }
-    // If surplus remaining, apply to latest lot by ID
-    if (remainingToRestore > 0) {
-      const targetLot = reversedLots[0];
-      await q.query(
-        `UPDATE batches SET "${updateCol}" = "${updateCol}" + $1 WHERE id = $2`,
-        [remainingToRestore, targetLot.id],
-      );
-    }
-    await resolveNegativeStock(cleanProduct, client);
-  } else {
-    const productLookup = await q.query(
-      "SELECT category FROM products WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1",
-      [cleanProduct],
-    );
-    const category =
-      productLookup.rows.length > 0 ? productLookup.rows[0].category : "Other";
-    await q.query(
-      `INSERT INTO batches (product_name, category, batch_number, quantity, "${updateCol}", date) VALUES ($1, $2, $3, 0, $4, CURRENT_DATE)`,
-      [cleanProduct, category, cleanBatch || "0", qty],
-    );
-  }
-}
-
-async function resolveNegativeStock(productName, client = null) {
-  const q = client || db;
-  const cleanProduct = (productName || "").trim();
-  if (!cleanProduct) return;
-  const cols = ["available_qty", "display_qty", "damage_qty"];
-
-  for (const col of cols) {
-    const negativeBatches = await q.query(
-      `SELECT id, batch_number, "${col}" FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) AND "${col}" < 0 ORDER BY date ASC`,
-      [cleanProduct],
-    );
-
-    if (negativeBatches.rows.length === 0) continue;
-
-    for (const negBatch of negativeBatches.rows) {
-      let needed = Math.abs(Number(negBatch[col]));
-      if (needed <= 0) continue;
-
-      const cleanBNo = (negBatch.batch_number || "0").trim();
-      let posQuery = `SELECT id, "${col}" FROM batches 
-                      WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) 
-                        AND "${col}" > 0 
-                        AND id != $2 
-                        AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM(COALESCE(NULLIF($3, ''), '0')))
-                      ORDER BY date ASC`;
-      const positiveBatches = await q.query(posQuery, [
-        cleanProduct,
-        negBatch.id,
-        cleanBNo,
-      ]);
-
-      for (const posBatch of positiveBatches.rows) {
-        if (needed <= 0) break;
-        const available = Number(posBatch[col]);
-        const transfer = Math.min(needed, available);
-
-        if (transfer > 0) {
-          await q.query(
-            `UPDATE batches SET "${col}" = "${col}" - $1 WHERE id = $2`,
-            [transfer, posBatch.id],
-          );
-          await q.query(
-            `UPDATE batches SET "${col}" = "${col}" + $1 WHERE id = $2`,
-            [transfer, negBatch.id],
-          );
-          needed -= transfer;
-        }
-      }
-    }
-  }
-
-  // Preserve 0-quantity batches in DB so zero-stock products can be searched and displayed
-}
+// Stock deduction, restoration, and movement logging live in ./stockService.js
 
 async function reconcileAllProductStocks(productName, client = null) {
   const q = client || db;
@@ -2246,11 +2371,16 @@ async function reconcileAllProductStocks(productName, client = null) {
       [cleanProduct],
     );
 
+    const hasCancelColsReconcile = await hasReturnCancellationColumns(q);
+    const activeRetWhere = hasCancelColsReconcile
+      ? `AND COALESCE(status, 'Active') != 'Cancelled'`
+      : ``;
+
     // 3. Fetch all active returns
     const activeReturns = await q.query(
       `SELECT id, batch_no, quantity
        FROM sales_returns
-       WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`,
+       WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1)) ${activeRetWhere}`,
       [cleanProduct],
     );
 
@@ -2300,13 +2430,19 @@ async function reconcileAllProductStocks(productName, client = null) {
     for (const [normKey, lots] of batchGroups.entries()) {
       const bNo = lots[0].batch_number;
 
-      // Sum all active (non-cancelled) challan quantities for this product & exact batch
+      // Sum net challan stock deductions across BOTH active and cancelled challans:
+      // - Active challans deduct full quantity
+      // - Cancelled challans deduct un-restored portion (quantity - COALESCE(restored_qty, quantity))
       const activeChallansRes = await q.query(
-        `SELECT COALESCE(SUM(quantity), 0) AS total_deducted
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN is_cancelled = FALSE THEN quantity
+             ELSE quantity - COALESCE(restored_qty, quantity)
+           END
+         ), 0) AS total_deducted
          FROM challans
          WHERE LOWER(TRIM(product)) = LOWER(TRIM($1))
-           AND LOWER(TRIM(batch_no)) = LOWER(TRIM($2))
-           AND is_cancelled = FALSE
+           AND LOWER(TRIM(COALESCE(NULLIF(batch_no, ''), '0'))) = LOWER(TRIM($2))
            AND (stock_category IS NULL OR LOWER(TRIM(stock_category)) = 'available')`,
         [cleanProduct, bNo],
       );
@@ -2314,12 +2450,14 @@ async function reconcileAllProductStocks(productName, client = null) {
         activeChallansRes.rows[0].total_deducted || 0,
       );
 
-      // Sum all sales return quantities for this product & exact batch
+      // Include all active sales returns (linked to active OR cancelled challans, independent, and legacy; exclude cancelled returns)
+      // so net physical formula (initial - totalDeducted + totalReturned) stays exact in all cases
       const activeReturnsRes = await q.query(
         `SELECT COALESCE(SUM(quantity), 0) AS total_returned
          FROM sales_returns
          WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))
-           AND LOWER(TRIM(batch_no)) = LOWER(TRIM($2))`,
+           AND LOWER(TRIM(COALESCE(NULLIF(batch_no, ''), '0'))) = LOWER(TRIM($2))
+           ${activeRetWhere}`,
         [cleanProduct, bNo],
       );
       const totalReturned = Number(
@@ -2777,9 +2915,13 @@ app.post("/api/sales/bulk", async (req, res) => {
 
   const finalCustomer = customer ? customer.trim() : "";
   const finalClientPhone = clientPhone ? clientPhone.trim() : "";
-  const finalOrderDate = orderDate || new Date().toISOString().split("T")[0];
+  const finalOrderDate = orderDate || getIstDateString();
   const finalRemarks = remarks || "";
   const finalStatus = status || "Pending";
+
+  if (!finalCustomer) {
+    return res.status(400).json({ error: "Customer name is required." });
+  }
 
   if (!rawItems || !Array.isArray(rawItems) || rawItems.length === 0) {
     return res
@@ -2896,6 +3038,7 @@ app.post("/api/sales/bulk", async (req, res) => {
 
       const salesList = [];
 
+      const bulkActor = resolveActor(req);
       for (const details of itemDetails) {
         const { item, fulfillableQty, pendingRemaining, finalBatchNo } =
           details;
@@ -2907,15 +3050,29 @@ app.post("/api/sales/bulk", async (req, res) => {
         const finalRate = Number(item.rate || 0);
         const finalGST = Number(item.GST || 0);
         const totalPrice = finalOrderedQty * finalRate;
+        const preSaleId = uid();
 
-        // Deduct stock immediately
+        // Deduct stock immediately and record movement
         const actualBatchNo = await deductStock(
           finalProduct,
           finalBatchNo,
           finalOrderedQty,
           finalStockCategory,
           client,
+          {
+            sourceType: "sale_create",
+            sourceId: preSaleId,
+            idempotencyPrefix: `sale_create:${preSaleId}`,
+            effectiveDate: finalOrderDate,
+            notes: `Order ${orderNum} bulk sale`,
+            actor: bulkActor,
+          },
         );
+        await resolveNegativeStock(finalProduct, client, {
+          sourceId: preSaleId,
+          effectiveDate: finalOrderDate,
+          actor: bulkActor,
+        });
         const batchIdentity = await resolveBatchIdentity(
           finalProduct,
           actualBatchNo || finalBatchNo,
@@ -2924,9 +3081,10 @@ app.post("/api/sales/bulk", async (req, res) => {
 
         const saleInsertResult = await client.query(
           `INSERT INTO sales 
-          (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Standard', $15, $16, $17, $18, $19, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+          (id, product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'Standard', $16, $17, $18, $19, $20, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
           [
+            preSaleId,
             batchIdentity.productId,
             batchIdentity.batchId,
             orderNum,
@@ -3062,7 +3220,7 @@ app.post("/api/sales", async (req, res) => {
   const finalDamageQty = Number(
     damage_qty !== undefined ? damage_qty : damageQty || 0,
   );
-  const finalOrderDate = order_date || new Date().toISOString().slice(0, 10);
+  const finalOrderDate = order_date || getIstDateString();
 
   try {
     const createdSale = await db.withTransaction(async (client) => {
@@ -3104,15 +3262,30 @@ app.post("/api/sales", async (req, res) => {
 
       const orderNum = `ORD-${Date.now().toString(36).toUpperCase()}`;
       const totalPrice = finalOrderedQty * finalRate;
+      const singleActor = resolveActor(req);
+      const preSaleId = uid();
 
-      // Deduct stock immediately
+      // Deduct stock immediately and record movement
       const actualBatchNo = await deductStock(
         finalProduct,
         finalBatchNo,
         finalOrderedQty,
         finalStockCategory,
         client,
+        {
+          sourceType: "sale_create",
+          sourceId: preSaleId,
+          idempotencyPrefix: `sale_create:${preSaleId}`,
+          effectiveDate: finalOrderDate,
+          notes: `Order ${orderNum} sale`,
+          actor: singleActor,
+        },
       );
+      await resolveNegativeStock(finalProduct, client, {
+        sourceId: preSaleId,
+        effectiveDate: finalOrderDate,
+        actor: singleActor,
+      });
       const batchIdentity = await resolveBatchIdentity(
         finalProduct,
         actualBatchNo || finalBatchNo,
@@ -3122,9 +3295,10 @@ app.post("/api/sales", async (req, res) => {
       // 3. Insert Sales record
       const result = await client.query(
         `INSERT INTO sales 
-        (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+        (id, product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
         [
+          preSaleId,
           batchIdentity.productId,
           batchIdentity.batchId,
           orderNum,
@@ -3228,9 +3402,10 @@ app.post("/api/sales", async (req, res) => {
 app.put("/api/sales/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    const saleActor = resolveActor(req);
     const updatedSale = await db.withTransaction(async (client) => {
-      // Get existing sale record
-      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
+      // Lock existing sale record FOR UPDATE
+      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1 FOR UPDATE", [
         id,
       ]);
       if (saleRes.rows.length === 0) {
@@ -3240,6 +3415,11 @@ app.put("/api/sales/:id", async (req, res) => {
       }
       const sale = saleRes.rows[0];
       const deliveredQty = Number(sale.delivered_qty || 0);
+      const existingCancelledQty = Number(sale.cancelled_qty || 0);
+      const activeOrderedTotal = Math.max(
+        0,
+        Number(sale.ordered_qty || 0) - existingCancelledQty,
+      );
 
       const updates = {};
 
@@ -3250,8 +3430,34 @@ app.put("/api/sales/:id", async (req, res) => {
             ? Number(req.body.quantity)
             : null;
 
-      // Delivered State: lock customer, product. Allow quantity INCREASE only.
-      if (deliveredQty >= Number(sale.ordered_qty)) {
+      if (sale.status === "Cancelled") {
+        const triesInventoryOrReactivate =
+          (newQtyFromBody !== null &&
+            newQtyFromBody !== Number(sale.ordered_qty || 0)) ||
+          (req.body.product !== undefined &&
+            req.body.product !== sale.product) ||
+          (req.body.productName !== undefined &&
+            req.body.productName !== sale.product) ||
+          (req.body.batch_no !== undefined &&
+            req.body.batch_no !== sale.batch_no) ||
+          (req.body.batchNo !== undefined &&
+            req.body.batchNo !== sale.batch_no) ||
+          (req.body.stock_category !== undefined &&
+            req.body.stock_category !== sale.stock_category) ||
+          (req.body.stockCategory !== undefined &&
+            req.body.stockCategory !== sale.stock_category) ||
+          (req.body.status !== undefined && req.body.status !== "Cancelled");
+        if (triesInventoryOrReactivate) {
+          const err = new Error(
+            "Cannot modify quantities, product, batch, or reactivate a fully cancelled sale.",
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      // Delivered State (all non-cancelled units delivered): lock customer, product; allow explicit qty amendment.
+      if (sale.status !== "Cancelled" && deliveredQty >= activeOrderedTotal) {
         const isTryingToEditLocked =
           (req.body.customer !== undefined &&
             req.body.customer !== sale.customer) ||
@@ -3261,7 +3467,6 @@ app.put("/api/sales/:id", async (req, res) => {
             req.body.product !== sale.product) ||
           (req.body.productName !== undefined &&
             req.body.productName !== sale.product) ||
-          // Allow increasing qty but not decreasing below deliveredQty
           (newQtyFromBody !== null && newQtyFromBody < deliveredQty);
 
         if (isTryingToEditLocked) {
@@ -3272,53 +3477,82 @@ app.put("/api/sales/:id", async (req, res) => {
           throw err;
         }
 
-        // Handle quantity increase on a fully-delivered order
         if (
           newQtyFromBody !== null &&
-          newQtyFromBody > Number(sale.ordered_qty)
+          newQtyFromBody !== Number(sale.ordered_qty || 0)
         ) {
-          const extraQty = newQtyFromBody - Number(sale.ordered_qty);
-          await deductStock(
-            sale.product,
-            sale.batch_no,
-            extraQty,
-            sale.stock_category,
-            client,
+          const oldActivePending = Math.max(
+            0,
+            Number(sale.ordered_qty || 0) - deliveredQty - existingCancelledQty,
           );
-          updates.ordered_qty = newQtyFromBody;
-          updates.pending_qty = newQtyFromBody - deliveredQty;
-          updates.status = "Partial";
+          const effectiveCancelledQty = Math.min(
+            existingCancelledQty,
+            Math.max(0, newQtyFromBody - deliveredQty),
+          );
+          const newPending = Math.max(
+            0,
+            newQtyFromBody - deliveredQty - effectiveCancelledQty,
+          );
+          const pendingDelta = newPending - oldActivePending;
 
-          // Create a P-draft challan for the extra pending quantity
-          const existingCH = await client.query(
-            "SELECT challan_no FROM challans WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE ORDER BY id ASC LIMIT 1",
-            [id],
-          );
-          const pChallanNum =
-            existingCH.rows.length > 0
-              ? existingCH.rows[0].challan_no.replace(/^CH-?/, "P-")
-              : await getNextChallanNumber("P-", client);
-          await client.query(
-            `INSERT INTO challans 
-            (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
-            [
-              pChallanNum,
-              id,
-              sale.customer,
-              sale.client_phone,
+          if (pendingDelta > 0) {
+            await deductStock(
               sale.product,
               sale.batch_no,
-              newQtyFromBody - deliveredQty,
-              sale.remarks || "",
+              pendingDelta,
               sale.stock_category,
-            ],
-          );
+              client,
+              {
+                sourceType: "sale_amend_deduct",
+                sourceId: id,
+                batchId: sale.batch_id,
+                productId: sale.product_id,
+                notes: `Order ${sale.order_no || id} qty increase (+${pendingDelta})`,
+                actor: saleActor,
+              },
+            );
+          }
+
+          updates.ordered_qty = newQtyFromBody;
+          updates.cancelled_qty = effectiveCancelledQty;
+          updates.pending_qty = newPending;
+          updates.status = newPending > 0 ? "Partial" : "Delivered";
+
+          if (newPending > 0) {
+            const existingCH = await client.query(
+              "SELECT challan_no FROM challans WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE ORDER BY id ASC LIMIT 1",
+              [id],
+            );
+            const pChallanNum =
+              existingCH.rows.length > 0
+                ? existingCH.rows[0].challan_no.replace(/^CH-?/, "P-")
+                : await getNextChallanNumber("P-", client);
+            await client.query(
+              `INSERT INTO challans
+              (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
+              [
+                pChallanNum,
+                id,
+                sale.customer,
+                sale.client_phone,
+                sale.product,
+                sale.batch_no,
+                newPending,
+                sale.remarks || "",
+                sale.stock_category,
+              ],
+            );
+          }
         }
       }
 
-      // Partial State: lock customer, product. Allow qty adjustments only if newQty >= deliveredQty.
-      if (deliveredQty > 0 && deliveredQty < Number(sale.ordered_qty)) {
+      // Partial State: lock customer, product. Adjust only uncancelled pending difference; never re-restore cancelled_qty.
+      if (
+        sale.status !== "Cancelled" &&
+        deliveredQty > 0 &&
+        deliveredQty < activeOrderedTotal
+      ) {
         const isTryingToEditLocked =
           (req.body.customer !== undefined &&
             req.body.customer !== sale.customer) ||
@@ -3339,6 +3573,13 @@ app.put("/api/sales/:id", async (req, res) => {
 
         const newQty = newQtyFromBody;
         if (newQty !== null) {
+          if (!Number.isFinite(newQty) || !Number.isInteger(newQty) || newQty <= 0) {
+            const err = new Error(
+              `Quantity must be a positive integer for ${sale.product}.`,
+            );
+            err.statusCode = 400;
+            throw err;
+          }
           if (newQty < deliveredQty) {
             const err = new Error(
               `Quantity cannot be reduced below the delivered quantity (${deliveredQty}).`,
@@ -3347,8 +3588,19 @@ app.put("/api/sales/:id", async (req, res) => {
             throw err;
           }
 
-          const oldQty = Number(sale.ordered_qty);
-          const diff = newQty - oldQty;
+          const oldPending = Math.max(
+            0,
+            Number(sale.ordered_qty || 0) - deliveredQty - existingCancelledQty,
+          );
+          const effectiveCancelledQty = Math.min(
+            existingCancelledQty,
+            Math.max(0, newQty - deliveredQty),
+          );
+          const newPending = Math.max(
+            0,
+            newQty - deliveredQty - effectiveCancelledQty,
+          );
+          const diff = newPending - oldPending;
           if (diff > 0) {
             await deductStock(
               sale.product,
@@ -3356,6 +3608,14 @@ app.put("/api/sales/:id", async (req, res) => {
               diff,
               sale.stock_category,
               client,
+              {
+                sourceType: "sale_amend_deduct",
+                sourceId: id,
+                batchId: sale.batch_id,
+                productId: sale.product_id,
+                notes: `Order ${sale.order_no || id} partial qty increase (+${diff})`,
+                actor: saleActor,
+              },
             );
           } else if (diff < 0) {
             await restoreStock(
@@ -3364,17 +3624,26 @@ app.put("/api/sales/:id", async (req, res) => {
               Math.abs(diff),
               sale.stock_category,
               client,
+              {
+                sourceType: "sale_amend_restore",
+                sourceId: id,
+                batchId: sale.batch_id,
+                productId: sale.product_id,
+                notes: `Order ${sale.order_no || id} partial qty decrease (${diff})`,
+                actor: saleActor,
+              },
             );
           }
 
           updates.ordered_qty = newQty;
-          updates.pending_qty = newQty - deliveredQty;
-          updates.status = newQty === deliveredQty ? "Delivered" : "Partial";
+          updates.cancelled_qty = effectiveCancelledQty;
+          updates.pending_qty = newPending;
+          updates.status = newPending === 0 ? "Delivered" : "Partial";
 
-          // Sync pending challans (P-draft) and active CH- delivery challans
-          const newPending = newQty - deliveredQty;
+          // Sync pending challans (P-draft) and active CH- delivery challans using updated newPending
 
-          // --- FIX: Also update any active (non-delivered) CH- delivery challan quantity
+          // --- FIX: Also update
+          // any active (non-delivered) CH- delivery challan quantity
           // when the order pending quantity is reduced below what the CH- challan covers.
           const activeCHChallansPartial = await client.query(
             `SELECT * FROM challans 
@@ -3438,8 +3707,8 @@ app.put("/api/sales/:id", async (req, res) => {
                 : await getNextChallanNumber("P-", client);
             const initialPStatus = sale.status === "Confirmed" ? "Confirmed" : "Pending";
             await client.query(
-              `INSERT INTO challans 
-              (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled) 
+              `INSERT INTO challans
+              (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled)
               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, FALSE, FALSE, FALSE)`,
               [
                 pChallanNum,
@@ -3458,9 +3727,9 @@ app.put("/api/sales/:id", async (req, res) => {
         }
       }
 
-      // Pending State (delivered_qty === 0): allow all edits
+      // Pending State (delivered_qty === 0): allow edits while respecting cancelled_qty
       let isInventoryChanged = false;
-      if (deliveredQty === 0) {
+      if (sale.status !== "Cancelled" && deliveredQty === 0) {
         const newQty =
           req.body.ordered_qty !== undefined
             ? Number(req.body.ordered_qty)
@@ -3497,9 +3766,17 @@ app.put("/api/sales/:id", async (req, res) => {
         }
 
         if (newQty !== null) {
+          const effectiveCancelledQty = Math.min(
+            existingCancelledQty,
+            Math.max(0, newQty),
+          );
+          const computedPending = Math.max(0, newQty - effectiveCancelledQty);
           updates.ordered_qty = newQty;
-          updates.pending_qty = newQty;
-          if (
+          updates.cancelled_qty = effectiveCancelledQty;
+          updates.pending_qty = computedPending;
+          if (computedPending === 0 && effectiveCancelledQty > 0) {
+            updates.status = "Cancelled";
+          } else if (
             sale.status === "Confirmed" ||
             sale.status === "Delivered" ||
             sale.status === "Partial"
@@ -3523,6 +3800,15 @@ app.put("/api/sales/:id", async (req, res) => {
             updates.ordered_qty !== undefined
               ? updates.ordered_qty
               : Number(sale.ordered_qty);
+          const finalCancelled =
+            updates.cancelled_qty !== undefined
+              ? updates.cancelled_qty
+              : existingCancelledQty;
+          const oldActivePending = Math.max(
+            0,
+            Number(sale.ordered_qty || 0) - existingCancelledQty,
+          );
+          const finalActivePending = Math.max(0, finalQty - finalCancelled);
           const finalProd =
             updates.product !== undefined ? updates.product : sale.product;
           const rawBatch =
@@ -3541,26 +3827,46 @@ app.put("/api/sales/:id", async (req, res) => {
                 ? req.body.stockCategory
                 : sale.stock_category;
 
-          // 1. Revert old stock deduction
-          await restoreStock(
-            sale.product,
-            sale.batch_no,
-            sale.ordered_qty,
-            sale.stock_category,
-            client,
-          );
+          // 1. Revert ONLY uncancelled active pending stock (never double-restore cancelled_qty)
+          if (oldActivePending > 0) {
+            await restoreStock(
+              sale.product,
+              sale.batch_no,
+              oldActivePending,
+              sale.stock_category,
+              client,
+              {
+                sourceType: "sale_amend_restore",
+                sourceId: id,
+                batchId: sale.batch_id,
+                productId: sale.product_id,
+                notes: `Order ${sale.order_no || id} pending edit revert`,
+                actor: saleActor,
+              },
+            );
+          }
 
-          // 2. Deduct new stock
-          const actualBatchNo = await deductStock(
-            finalProd,
-            finalBatch,
-            finalQty,
-            finalStockCat,
-            client,
-          );
+          // 2. Deduct new active pending stock
+          let actualBatchNo = finalBatch || sale.batch_no || null;
+          if (finalActivePending > 0) {
+            actualBatchNo = await deductStock(
+              finalProd,
+              finalBatch,
+              finalActivePending,
+              finalStockCat,
+              client,
+              {
+                sourceType: "sale_amend_deduct",
+                sourceId: id,
+                batchId: finalProd === sale.product && finalBatch === sale.batch_no ? sale.batch_id : null,
+                notes: `Order ${sale.order_no || id} pending edit apply`,
+                actor: saleActor,
+              },
+            );
+          }
           updates.batch_no = actualBatchNo || finalBatch || null;
 
-          // 3. Sync and distribute quantity accurately across active challans for this sale item
+          // 3. Sync and distribute remaining active pending quantity across active challans for this sale item
           const finalCustomer =
             updates.customer !== undefined ? updates.customer : sale.customer;
           const finalClientPhone =
@@ -3592,31 +3898,35 @@ app.put("/api/sales/:id", async (req, res) => {
               (c) => c.challan_no.startsWith("P-") && c.status === "Pending",
             );
 
-            let remainingQty = finalQty;
+            let remainingQty = finalActivePending;
 
             // 1. Allocate quantity to main delivery / confirmed challans first
             for (const ch of chChallans) {
               const allocatedQty = Math.min(
                 remainingQty,
-                Number(ch.quantity || 0) || finalQty,
+                Number(ch.quantity || 0) || remainingQty,
               );
               remainingQty = Math.max(0, remainingQty - allocatedQty);
 
-              await client.query(
-                `UPDATE challans 
-                 SET customer = $1, client_phone = $2, product = $3, batch_no = $4, quantity = $5, stock_category = $6, notes = $7 
-                 WHERE id = $8`,
-                [
-                  finalCustomer,
-                  finalClientPhone,
-                  finalProd,
-                  actualBatchNo,
-                  allocatedQty,
-                  finalStockCat,
-                  finalRemarks || "",
-                  ch.id,
-                ],
-              );
+              if (allocatedQty > 0) {
+                await client.query(
+                  `UPDATE challans
+                   SET customer = $1, client_phone = $2, product = $3, batch_no = $4, quantity = $5, stock_category = $6, notes = $7
+                   WHERE id = $8`,
+                  [
+                    finalCustomer,
+                    finalClientPhone,
+                    finalProd,
+                    actualBatchNo,
+                    allocatedQty,
+                    finalStockCat,
+                    finalRemarks || "",
+                    ch.id,
+                  ],
+                );
+              } else {
+                await client.query("DELETE FROM challans WHERE id = $1", [ch.id]);
+              }
             }
 
             // 2. Assign remaining unhandled pending quantity to draft P- challan
@@ -3640,15 +3950,12 @@ app.put("/api/sales/:id", async (req, res) => {
                   );
                   remainingQty = 0;
                 } else {
-                  // Remove redundant/exhausted pending draft challan when order is already fully covered by delivery challan
                   await client.query("DELETE FROM challans WHERE id = $1", [
                     pCh.id,
                   ]);
                 }
               }
             } else if (remainingQty > 0) {
-              // No P-draft exists yet but there is extra qty (e.g. user increased ordered qty above CH fulfilled qty)
-              // Create a new P-draft challan for the extra unhandled pending quantity
               const existingCH = await client.query(
                 "SELECT challan_no FROM challans WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE ORDER BY id ASC LIMIT 1",
                 [id],
@@ -3673,8 +3980,6 @@ app.put("/api/sales/:id", async (req, res) => {
                   finalStockCat,
                 ],
               );
-              // Update pending_qty on the sale to reflect the extra unhandled qty
-              updates.pending_qty = remainingQty;
             }
           }
         }
@@ -3830,43 +4135,55 @@ app.put("/api/sales/:id", async (req, res) => {
 app.delete("/api/sales/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    const deleteSaleActor = resolveActor(req);
     let deletedSale = null;
     await db.withTransaction(async (client) => {
       const existingSaleRes = await client.query(
-        "SELECT * FROM sales WHERE id = $1",
+        "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
         [id],
       );
-      deletedSale = existingSaleRes.rows[0] || null;
-      // Fetch associated non-cancelled challans to restore their stock
-      const challansRes = await client.query(
-        "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE",
+      if (existingSaleRes.rows.length === 0) return;
+      deletedSale = existingSaleRes.rows[0];
+      // Lock all associated challans first
+      const allSaleChallansRes = await client.query(
+        "SELECT * FROM challans WHERE sales_id = $1 ORDER BY id ASC FOR UPDATE",
         [id],
       );
-      for (const item of challansRes.rows) {
+      const allSaleChallanIds = allSaleChallansRes.rows.map((c) => c.id);
+      const linkedReturnCheck = await client.query(
+        `SELECT 1 FROM sales_returns
+         WHERE sales_id = $1 OR ($2::uuid[] <> '{}'::uuid[] AND challan_id = ANY($2::uuid[]))
+         LIMIT 1`,
+        [id, allSaleChallanIds],
+      );
+      let hasAllocatedReturns = false;
+      if (await hasReturnAllocationsTable(client)) {
+        const allocCheck = await client.query(
+          `SELECT 1 FROM sales_return_allocations
+           WHERE sales_id = $1 OR ($2::uuid[] <> '{}'::uuid[] AND challan_id = ANY($2::uuid[]))
+           LIMIT 1`,
+          [id, allSaleChallanIds],
+        );
+        hasAllocatedReturns = allocCheck.rows.length > 0;
+      }
+      if (linkedReturnCheck.rows.length > 0 || hasAllocatedReturns) {
+        const err = new Error(
+          "Cannot permanently delete a sales order that has linked or allocated sales returns; use Cancel Order instead to preserve return history.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const activeChallansToRestore = allSaleChallansRes.rows.filter(
+        (c) => !c.is_cancelled && c.status !== "Cancelled",
+      );
+      const deleteTrack = createCancelReturnTracker();
+      for (const item of activeChallansToRestore) {
         const stockCategory = item.stock_category || "Available";
-
-        // 1. Get total returns for this client, product and batch
-        const returnsRes = await client.query(
-          `SELECT COALESCE(SUM(quantity), 0) AS total_returns 
-           FROM sales_returns 
-           WHERE client_name = $1 AND product_name = $2 AND batch_no = $3`,
-          [item.customer, item.product, item.batch_no || "0"],
-        );
-        const totalReturns = Number(returnsRes.rows[0].total_returns || 0);
-
-        // 2. Get total returns already applied to other cancelled challans
-        const appliedRes = await client.query(
-          `SELECT COALESCE(SUM(quantity - COALESCE(restored_qty, quantity)), 0) AS total_applied 
-           FROM challans 
-           WHERE customer = $1 AND product = $2 AND batch_no = $3 AND is_cancelled = TRUE`,
-          [item.customer, item.product, item.batch_no || "0"],
-        );
-        const totalApplied = Number(appliedRes.rows[0].total_applied || 0);
-
-        const unappliedReturns = Math.max(0, totalReturns - totalApplied);
-        const restoreQty = Math.max(
-          0,
-          Number(item.quantity || 0) - unappliedReturns,
+        const { restoreQty } = await computeChallanCancelRestoration(
+          client,
+          item,
+          deleteTrack,
         );
 
         if (restoreQty > 0) {
@@ -3876,6 +4193,16 @@ app.delete("/api/sales/:id", async (req, res) => {
             restoreQty,
             stockCategory,
             client,
+            {
+              sourceType: "sale_delete_restore",
+              sourceId: id,
+              idempotencyPrefix: `sale_delete:${item.id}`,
+              batchId: item.batch_id,
+              productId: item.product_id,
+              effectiveDate: getIstDateString(),
+              notes: `Deleted sale ${deletedSale.order_no || id} (Challan: ${item.challan_no || item.id})`,
+              actor: deleteSaleActor,
+            },
           );
         }
       }
@@ -3899,7 +4226,7 @@ app.delete("/api/sales/:id", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -3909,7 +4236,7 @@ app.put("/api/sales/:id/confirm", async (req, res) => {
   try {
     let confirmedSale = null;
     await db.withTransaction(async (client) => {
-      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
+      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1 FOR UPDATE", [
         id,
       ]);
       if (saleRes.rows.length === 0) {
@@ -3951,18 +4278,147 @@ app.put("/api/sales/:id/confirm", async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("PUT /api/sales/:id/confirm error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
+
+// Shared transactional delivery validator & executor used across all delivery endpoints.
+// Assumes caller has already locked `sale` (first) and `challan` (second) via FOR UPDATE.
+async function validateAndDeliverChallan(
+  client,
+  sale,
+  challan,
+  { effectiveDeliveredAt = null, effectiveDeliveryDate = null } = {},
+) {
+  if (challan.is_cancelled || challan.status === "Cancelled") {
+    const err = new Error("Cannot deliver a cancelled challan.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (challan.status === "Delivered") {
+    const err = new Error("Challan is already delivered.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (challan.status !== "Pending" && challan.status !== "Confirmed") {
+    const err = new Error("Challan is not in a deliverable state.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (!sale) {
+    const err = new Error("Associated Sale record not found.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  if (sale.status === "Cancelled") {
+    const err = new Error("Cannot deliver a challan for a cancelled sales order.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const quantityToDeliver = Number(challan.quantity || 0);
+  if (quantityToDeliver <= 0) {
+    await client.query("DELETE FROM challans WHERE id = $1", [challan.id]);
+    return { removedEmpty: true, challan, newStatus: sale.status };
+  }
+
+  // Revalidate eligible delivery quantity inside the transaction against authoritative
+  // current sale & active challan rows (excluding this challan from otherActiveNonDeliveredQty).
+  const allSaleChallansRes = await client.query(
+    "SELECT id, challan_no, quantity, status, is_cancelled FROM challans WHERE sales_id = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
+    [sale.id],
+  );
+  const activeChallans = allSaleChallansRes.rows.filter(
+    (c) => !c.is_cancelled && c.status !== "Cancelled",
+  );
+  const deliveredInChallans = activeChallans
+    .filter((c) => c.status === "Delivered")
+    .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
+  const effectiveDeliveredQty = Math.max(
+    Number(sale.delivered_qty || 0),
+    deliveredInChallans,
+  );
+  const cancelledQty = Math.max(0, Number(sale.cancelled_qty || 0));
+  const otherActiveNonDeliveredQty = activeChallans
+    .filter(
+      (c) => c.status !== "Delivered" && String(c.id) !== String(challan.id),
+    )
+    .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
+
+  const eligibleDeliveryQty = Math.max(
+    0,
+    Number(sale.ordered_qty || 0) -
+      effectiveDeliveredQty -
+      cancelledQty -
+      otherActiveNonDeliveredQty,
+  );
+
+  if (quantityToDeliver > eligibleDeliveryQty) {
+    const err = new Error(
+      `Cannot deliver challan ${challan.challan_no || challan.id}: challan quantity (${quantityToDeliver}) exceeds currently eligible delivery quantity (${eligibleDeliveryQty}).`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const deliveredAtVal = effectiveDeliveredAt || new Date();
+  const deliveryDateVal =
+    effectiveDeliveryDate || getIstDateString(deliveredAtVal);
+
+  await client.query(
+    `UPDATE challans
+     SET status = 'Delivered', batch_no = $1, delivered_at = $2, delivery_date = $3, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $4`,
+    [challan.batch_no || "0", deliveredAtVal, deliveryDateVal, challan.id],
+  );
+
+  const delSumRes = await client.query(
+    `SELECT COALESCE(SUM(quantity), 0) AS del_sum FROM challans WHERE sales_id = $1 AND status = 'Delivered' AND is_cancelled = FALSE`,
+    [sale.id],
+  );
+  const newDeliveredQty = Number(delSumRes.rows[0].del_sum || 0);
+  const newPendingQty = Math.max(
+    0,
+    Number(sale.ordered_qty || 0) - newDeliveredQty - cancelledQty,
+  );
+  const newStatus =
+    newPendingQty === 0 && newDeliveredQty > 0
+      ? cancelledQty > 0
+        ? "Partial"
+        : "Delivered"
+      : newDeliveredQty > 0
+        ? "Partial"
+        : "Pending";
+
+  await client.query(
+    `UPDATE sales
+     SET delivered_qty = $1, pending_qty = $2, status = $3, delivered_at = $4, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $5`,
+    [newDeliveredQty, newPendingQty, newStatus, deliveredAtVal, sale.id],
+  );
+
+  return {
+    removedEmpty: false,
+    challan,
+    newDeliveredQty,
+    newPendingQty,
+    newStatus,
+    eligibleDeliveryQty,
+  };
+}
 
 // Deliver a sale directly from the Sales page — deducts stock via its pending/confirmed challan
 app.put("/api/sales/:id/deliver", async (req, res) => {
   const { id } = req.params;
   try {
     const result = await db.withTransaction(async (client) => {
-      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
+      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1 FOR UPDATE", [
         id,
       ]);
       if (saleRes.rows.length === 0) {
@@ -3974,13 +4430,17 @@ app.put("/api/sales/:id/deliver", async (req, res) => {
 
       if (sale.status === "Delivered" || sale.status === "Cancelled") {
         const err = new Error(`Sale is already ${sale.status}.`);
-        err.statusCode = 400;
+        err.statusCode = sale.status === "Cancelled" ? 409 : 400;
         throw err;
       }
 
-      // Find the first active (non-cancelled) challan for this sale
+      // Lock active challans, preferring CH-/Confirmed over Pending P-
       const challanRes = await client.query(
-        "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE AND status != 'Delivered' ORDER BY created_at ASC LIMIT 1",
+        `SELECT * FROM challans
+         WHERE sales_id = $1 AND is_cancelled = FALSE AND status != 'Cancelled' AND status != 'Delivered'
+         ORDER BY (CASE WHEN challan_no LIKE 'CH%' OR status = 'Confirmed' THEN 0 ELSE 1 END), created_at ASC, id ASC
+         LIMIT 1
+         FOR UPDATE`,
         [id],
       );
 
@@ -3992,35 +4452,9 @@ app.put("/api/sales/:id/deliver", async (req, res) => {
         throw err;
       }
       const challan = challanRes.rows[0];
-      const quantityToDeliver = Number(challan.quantity);
-      const stockCategory = challan.stock_category || "Available";
-      const productName = challan.product;
-      const batchNo = challan.batch_no;
+      const deliveryOutcome = await validateAndDeliverChallan(client, sale, challan);
 
-      const lastBatchNo = batchNo;
-
-      // Update Sale to Delivered
-      const newDeliveredQty =
-        Number(sale.delivered_qty || 0) + quantityToDeliver;
-      const newPendingQty = Math.max(
-        0,
-        Number(sale.pending_qty || 0) - quantityToDeliver,
-      );
-      let newStatus =
-        newDeliveredQty >= Number(sale.ordered_qty) ? "Delivered" : "Partial";
-
-      await client.query(
-        `UPDATE sales SET delivered_qty = $1, pending_qty = $2, status = $3, delivered_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $4`,
-        [newDeliveredQty, newPendingQty, newStatus, id],
-      );
-
-      // Mark challan as Delivered
-      await client.query(
-        `UPDATE challans SET status = 'Delivered', batch_no = $1, delivered_at = CURRENT_TIMESTAMP, delivery_date = CURRENT_DATE, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-        [lastBatchNo || batchNo || "0", challan.id],
-      );
-
-      return { success: true, status: newStatus, sale };
+      return { success: true, status: deliveryOutcome.newStatus, sale };
     });
 
     await logAudit(req, {
@@ -4045,8 +4479,69 @@ app.put("/api/sales/:id/deliver", async (req, res) => {
 
 app.get("/api/sales-returns", async (req, res) => {
   try {
+    const hasAllocTable = await hasReturnAllocationsTable(db);
+    const hasCancelCols = await hasReturnCancellationColumns(db);
+    const remExpr = hasCancelCols
+      ? `CASE
+           WHEN COALESCE(sr.status, 'Active') = 'Cancelled' THEN 0
+           WHEN COALESCE(sr.return_type, 'independent') = 'independent'
+           THEN GREATEST(0, COALESCE(sr.quantity, 0) - COALESCE(alloc.allocated_qty, 0))::int
+           ELSE 0
+         END AS remaining_independent_qty`
+      : `CASE
+           WHEN COALESCE(sr.return_type, 'independent') = 'independent'
+           THEN GREATEST(0, COALESCE(sr.quantity, 0) - COALESCE(alloc.allocated_qty, 0))::int
+           ELSE 0
+         END AS remaining_independent_qty`;
+    const noAllocRemExpr = hasCancelCols
+      ? `CASE WHEN COALESCE(sr.status, 'Active') = 'Cancelled' THEN 0 WHEN COALESCE(sr.return_type, 'independent') = 'independent' THEN COALESCE(sr.quantity, 0)::int ELSE 0 END AS remaining_independent_qty`
+      : `CASE WHEN COALESCE(sr.return_type, 'independent') = 'independent' THEN COALESCE(sr.quantity, 0)::int ELSE 0 END AS remaining_independent_qty`;
+
+    if (!hasAllocTable) {
+      const result = await db.query(
+        `SELECT
+           sr.*,
+           0::int AS allocated_qty,
+           ${noAllocRemExpr},
+           '[]'::json AS allocations
+         FROM sales_returns sr
+         ORDER BY sr.receive_date DESC, sr.created_at DESC`,
+      );
+      return res.json(result.rows);
+    }
+
     const result = await db.query(
-      "SELECT * FROM sales_returns ORDER BY receive_date DESC, created_at DESC",
+      `SELECT
+         sr.*,
+         COALESCE(alloc.allocated_qty, 0)::int AS allocated_qty,
+         ${remExpr},
+         COALESCE(alloc.allocations, '[]'::json) AS allocations
+       FROM sales_returns sr
+       LEFT JOIN (
+         SELECT
+           sra.sales_return_id,
+           COALESCE(SUM(sra.allocated_qty), 0)::int AS allocated_qty,
+           JSON_AGG(
+             JSON_BUILD_OBJECT(
+               'id', sra.id,
+               'salesReturnId', sra.sales_return_id,
+               'salesId', sra.sales_id,
+               'challanId', sra.challan_id,
+               'challanNo', sra.challan_no,
+               'orderNo', s.order_no,
+               'allocatedQty', sra.allocated_qty,
+               'notes', sra.notes,
+               'allocatedBy', sra.allocated_by,
+               'challanCancelled', COALESCE(c.is_cancelled, FALSE),
+               'createdAt', sra.created_at
+             ) ORDER BY sra.created_at ASC, sra.id ASC
+           ) AS allocations
+         FROM sales_return_allocations sra
+         LEFT JOIN sales s ON s.id = sra.sales_id
+         LEFT JOIN challans c ON c.id = sra.challan_id
+         GROUP BY sra.sales_return_id
+       ) alloc ON alloc.sales_return_id = sr.id
+       ORDER BY sr.receive_date DESC, sr.created_at DESC`,
     );
     res.json(result.rows);
   } catch (err) {
@@ -4064,63 +4559,297 @@ app.post("/api/sales-returns", async (req, res) => {
     quantity,
     batch_no,
     notes,
+    return_type,
+    sales_id,
+    challan_id,
+    challan_no,
+    idempotency_key,
+    client_request_id,
   } = req.body;
   const qty = Number(quantity || 0);
-  const cleanBNo = (batch_no || "0").trim();
+  const idemKey =
+    (idempotency_key && String(idempotency_key).trim()) ||
+    (client_request_id && String(client_request_id).trim()) ||
+    null;
+
   try {
+    if (!Number.isFinite(qty) || qty <= 0) {
+      const err = new Error("Return quantity must be greater than 0");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const srActor = resolveActor(req);
+    let wasDeduplicated = false;
     const createdReturn = await db.withTransaction(async (client) => {
-      if (qty > 0) {
-        await restoreStock(product_name, cleanBNo, qty, "Available", client);
+      if (idemKey) {
+        const existingIdem = await client.query(
+          "SELECT * FROM sales_returns WHERE idempotency_key = $1 FOR UPDATE",
+          [idemKey],
+        );
+        if (existingIdem.rows.length > 0) {
+          wasDeduplicated = true;
+          return existingIdem.rows[0];
+        }
       }
 
-      const batchIdentity = await resolveBatchIdentity(
-        product_name,
-        cleanBNo,
+      const hasLinkRef = Boolean(challan_id || sales_id);
+      if (return_type === "independent" && hasLinkRef) {
+        const err = new Error(
+          "Independent stock return cannot be linked to a sale or challan.",
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const isSalesLinked = return_type === "sales_linked" || hasLinkRef;
+      let resolvedReturnType = isSalesLinked ? "sales_linked" : "independent";
+      let targetChallan = null;
+      let finalProductName = (product_name || "").trim();
+      let finalBatchNo = (batch_no || "0").trim();
+      let finalClientName = client_name;
+      let finalClientPhone = client_phone;
+      let restoreCategory = "Available";
+      let batchIdentity;
+
+      if (isSalesLinked) {
+        // Canonical lock order: sales -> challans -> sales_returns -> sales_return_allocations -> batches
+        if (!challan_id && !sales_id) {
+          const err = new Error(
+            "A sales-linked return requires a target challan_id or sales_id.",
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        let discoveredSalesId = sales_id ? String(sales_id).trim() : null;
+        if (challan_id) {
+          const preChRes = await client.query(
+            "SELECT id, sales_id FROM challans WHERE id = $1",
+            [challan_id],
+          );
+          if (preChRes.rows.length === 0) {
+            const err = new Error("Linked challan not found.");
+            err.statusCode = 404;
+            throw err;
+          }
+          if (preChRes.rows[0].sales_id) {
+            discoveredSalesId = String(preChRes.rows[0].sales_id);
+          }
+        }
+
+        let lockedSalesId = null;
+        if (discoveredSalesId) {
+          await client.query(
+            "SELECT id FROM sales WHERE id = $1 FOR UPDATE",
+            [discoveredSalesId],
+          );
+          lockedSalesId = discoveredSalesId;
+        }
+
+        if (challan_id) {
+          const chRes = await client.query(
+            "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
+            [challan_id],
+          );
+          if (chRes.rows.length === 0) {
+            const err = new Error("Linked challan not found.");
+            err.statusCode = 404;
+            throw err;
+          }
+          targetChallan = chRes.rows[0];
+        } else {
+          const chListRes = await client.query(
+            "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
+            [sales_id],
+          );
+          if (chListRes.rows.length === 0) {
+            const err = new Error(
+              "No active challan found for the selected sale; cannot record sales-linked return.",
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          if (chListRes.rows.length > 1) {
+            const err = new Error(
+              "Multiple active challans exist for this sale; please select the specific challan_id for this return.",
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          targetChallan = chListRes.rows[0];
+        }
+
+        if (targetChallan.sales_id && String(targetChallan.sales_id) !== lockedSalesId) {
+          await client.query(
+            "SELECT id FROM sales WHERE id = $1 FOR UPDATE",
+            [targetChallan.sales_id],
+          );
+        }
+
+        if (targetChallan.is_cancelled || targetChallan.status === "Cancelled") {
+          const err = new Error(
+            `Challan ${targetChallan.challan_no} is already cancelled; record an Independent stock return instead.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        if (
+          finalProductName &&
+          finalProductName.toLowerCase() !==
+            (targetChallan.product || "").trim().toLowerCase()
+        ) {
+          const err = new Error(
+            `Return product "${finalProductName}" does not match challan ${targetChallan.challan_no} product "${targetChallan.product}".`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const normTargetBatch = (targetChallan.batch_no || "0").trim().toLowerCase();
+        if (
+          batch_no !== undefined &&
+          batch_no !== null &&
+          String(batch_no).trim() !== "" &&
+          String(batch_no).trim().toLowerCase() !== normTargetBatch
+        ) {
+          const err = new Error(
+            `Return batch "${batch_no}" does not match challan ${targetChallan.challan_no} batch "${targetChallan.batch_no || "0"}".`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        finalProductName = targetChallan.product;
+        finalBatchNo = (targetChallan.batch_no || "0").trim();
+        finalClientName = finalClientName || targetChallan.customer;
+        finalClientPhone =
+          finalClientPhone !== undefined
+            ? finalClientPhone
+            : targetChallan.client_phone;
+        restoreCategory = targetChallan.stock_category || "Available";
+
+        const activeSrCond = (await hasReturnCancellationColumns(client))
+          ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+          : "";
+        const existingRetRes = await client.query(
+          `SELECT id, quantity FROM sales_returns
+           WHERE challan_id = $1 AND return_type = 'sales_linked' ${activeSrCond}
+           ORDER BY id ASC FOR UPDATE`,
+          [targetChallan.id],
+        );
+        let alreadyAllocated = 0;
+        if (await hasReturnAllocationsTable(client)) {
+          const existingAllocRes = await client.query(
+            `SELECT id, allocated_qty FROM sales_return_allocations
+             WHERE challan_id = $1
+             ORDER BY id ASC FOR UPDATE`,
+            [targetChallan.id],
+          );
+          alreadyAllocated = existingAllocRes.rows.reduce(
+            (sum, r) => sum + Number(r.allocated_qty || 0),
+            0,
+          );
+        }
+        const alreadyReturned =
+          existingRetRes.rows.reduce(
+            (sum, r) => sum + Number(r.quantity || 0),
+            0,
+          ) + alreadyAllocated;
+        const remainingReturnable = Math.max(
+          0,
+          Number(targetChallan.quantity || 0) - alreadyReturned,
+        );
+        if (qty > remainingReturnable) {
+          const err = new Error(
+            `Return quantity (${qty}) exceeds remaining returnable quantity (${remainingReturnable}) for challan ${targetChallan.challan_no}.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        batchIdentity =
+          targetChallan.product_id && targetChallan.batch_id
+            ? {
+                productId: targetChallan.product_id,
+                batchId: targetChallan.batch_id,
+              }
+            : await resolveBatchIdentity(finalProductName, finalBatchNo, client);
+      } else {
+        batchIdentity = await resolveBatchIdentity(
+          finalProductName,
+          finalBatchNo,
+          client,
+        );
+      }
+
+      const preReturnId = uid();
+
+      await restoreStock(
+        finalProductName,
+        finalBatchNo,
+        qty,
+        restoreCategory,
         client,
+        {
+          sourceType: "sales_return",
+          sourceId: preReturnId,
+          idempotencyPrefix: `sales_return:${preReturnId}`,
+          batchId: batchIdentity.batchId,
+          productId: batchIdentity.productId,
+          effectiveDate: receive_date || null,
+          notes:
+            resolvedReturnType === "sales_linked" && targetChallan
+              ? `Sales return for ${targetChallan.challan_no} from ${finalClientName || "Client"}`
+              : `Independent stock return from ${finalClientName || "Client"}`,
+          actor: srActor,
+        },
       );
 
       const result = await client.query(
         `INSERT INTO sales_returns
-         (product_id, batch_id, client_name, client_phone, price_category, receive_date, product_name, quantity, batch_no, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         (id, product_id, batch_id, sales_id, challan_id, challan_no, return_type, idempotency_key, client_name, client_phone, price_category, receive_date, product_name, quantity, batch_no, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING *`,
         [
+          preReturnId,
           batchIdentity.productId,
           batchIdentity.batchId,
-          client_name,
-          client_phone,
+          targetChallan ? targetChallan.sales_id || null : null,
+          targetChallan ? targetChallan.id : null,
+          targetChallan ? targetChallan.challan_no : challan_no || null,
+          resolvedReturnType,
+          idemKey,
+          finalClientName,
+          finalClientPhone,
           price_category,
           receive_date,
-          product_name,
+          finalProductName,
           qty,
-          batch_no || null,
+          targetChallan ? targetChallan.batch_no || null : batch_no || null,
           notes || null,
         ],
       );
 
-      // Reconcile stock for this product so available_qty incorporates the sales return
-      await reconcileAllProductStocks(product_name, client);
-      await resolveNegativeStock(product_name, client);
-
       return result.rows[0];
     });
 
-    await logAudit(req, {
-      module: "sales_returns",
-      action: "CREATE",
-      entityType: "sales_return",
-      entityId: createdReturn.id,
-      entityName: `${createdReturn.client_name || ""} - ${createdReturn.product_name || ""}`.trim(),
-      summary: `Created sales return: ${createdReturn.quantity} x ${createdReturn.product_name} from ${createdReturn.client_name}`,
-      newData: createdReturn,
-    });
+    if (!wasDeduplicated) {
+      await logAudit(req, {
+        module: "sales_returns",
+        action: "CREATE",
+        entityType: "sales_return",
+        entityId: createdReturn.id,
+        entityName: `${createdReturn.client_name || ""} - ${createdReturn.product_name || ""}`.trim(),
+        summary: `Created ${createdReturn.return_type} return: ${createdReturn.quantity} x ${createdReturn.product_name} from ${createdReturn.client_name}${createdReturn.challan_no ? ` (${createdReturn.challan_no})` : ""}`,
+        newData: createdReturn,
+      });
+    }
 
     res.json(createdReturn);
   } catch (err) {
-    if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
-    }
-    res.status(err.statusCode || 500).json({ error: err.message });
+    return sendSalesReturnError(res, "POST /api/sales-returns", err);
   }
 });
 
@@ -4131,18 +4860,166 @@ app.put("/api/sales-returns/:id", async (req, res) => {
     client_phone,
     price_category,
     receive_date,
+    product_id,
     product_name,
     quantity,
     batch_no,
+    batch_id,
     notes,
+    return_type,
+    challan_id,
+    sales_id,
+    edit_idempotency_key,
   } = req.body;
-  const newQty = Number(quantity || 0);
+  const newQty = Number(quantity);
 
   try {
+    if (!isValidUuid(id)) {
+      const err = new Error("Invalid sales return ID");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!Number.isInteger(newQty) || newQty <= 0) {
+      const err = new Error("Return quantity must be a positive whole number");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (product_id !== undefined && product_id !== null && String(product_id).trim() !== "" && !isValidUuid(String(product_id))) {
+      const err = new Error("Invalid product_id");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (challan_id !== undefined && challan_id !== null && String(challan_id).trim() !== "" && !isValidUuid(String(challan_id))) {
+      const err = new Error("Invalid challan_id");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (sales_id !== undefined && sales_id !== null && String(sales_id).trim() !== "" && !isValidUuid(String(sales_id))) {
+      const err = new Error("Invalid sales_id");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (batch_id !== undefined && batch_id !== null && String(batch_id).trim() !== "" && !isValidUuid(String(batch_id))) {
+      const err = new Error("Invalid batch_id");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanEditKey =
+      typeof edit_idempotency_key === "string" && edit_idempotency_key.trim()
+        ? edit_idempotency_key.trim()
+        : null;
+
+    const srEditActor = resolveActor(req);
     const updatedReturn = await db.withTransaction(async (client) => {
-      // 1. Fetch existing return record
+      // 0. Check idempotent replay for double-submit / retry protection
+      if (cleanEditKey) {
+        const replayCheck = await client.query(
+          `SELECT 1 FROM stock_movements
+           WHERE idempotency_key LIKE $1 AND source_id = $2
+           LIMIT 1`,
+          [`sales_return_edit:${cleanEditKey}:%`, String(id)],
+        );
+        if (replayCheck.rows.length > 0) {
+          const currentRes = await client.query(
+            "SELECT * FROM sales_returns WHERE id = $1",
+            [id],
+          );
+          if (currentRes.rows.length > 0) {
+            return {
+              updated: currentRes.rows[0],
+              oldReturn: currentRes.rows[0],
+              idempotentReplay: true,
+            };
+          }
+        }
+      }
+
+      // 0b. Discover referenced sales & challan rows and acquire locks in canonical order:
+      // sales -> challans -> sales_returns -> sales_return_allocations -> batches
+      const preMetaRes = await client.query(
+        `SELECT id, challan_id, sales_id FROM sales_returns WHERE id = $1`,
+        [id],
+      );
+      if (preMetaRes.rows.length === 0) {
+        const err = new Error("Sales return not found");
+        err.statusCode = 404;
+        throw err;
+      }
+      const preMeta = preMetaRes.rows[0];
+      const hasAllocTable = await hasReturnAllocationsTable(client);
+      const allocMetaRows = hasAllocTable
+        ? (
+            await client.query(
+              `SELECT challan_id, sales_id FROM sales_return_allocations WHERE sales_return_id = $1`,
+              [id],
+            )
+          ).rows
+        : [];
+
+      const candidateChallanIds = Array.from(
+        new Set(
+          [
+            preMeta.challan_id,
+            challan_id && String(challan_id).trim() ? String(challan_id).trim() : null,
+            ...allocMetaRows.map((r) => r.challan_id),
+          ].filter((v) => v && isValidUuid(String(v))),
+        ),
+      );
+      let chLookupRows = [];
+      if (candidateChallanIds.length > 0) {
+        chLookupRows = (
+          await client.query(
+            `SELECT id, sales_id FROM challans WHERE id = ANY($1::uuid[])`,
+            [candidateChallanIds],
+          )
+        ).rows;
+      }
+      const reqSalesUuid =
+        sales_id && String(sales_id).trim() && isValidUuid(String(sales_id).trim())
+          ? String(sales_id).trim()
+          : null;
+      const candidateSalesIds = Array.from(
+        new Set(
+          [
+            preMeta.sales_id,
+            reqSalesUuid,
+            ...allocMetaRows.map((r) => r.sales_id),
+            ...chLookupRows.map((r) => r.sales_id),
+          ]
+            .filter((v) => v && isValidUuid(String(v)))
+            .map(String),
+        ),
+      ).sort();
+
+      if (candidateSalesIds.length > 0) {
+        await client.query(
+          `SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+          [candidateSalesIds],
+        );
+      }
+
+      const challanLockIds = new Set(candidateChallanIds.map(String));
+      if (reqSalesUuid) {
+        const extraChRes = await client.query(
+          `SELECT id FROM challans WHERE sales_id = $1::uuid`,
+          [reqSalesUuid],
+        );
+        for (const r of extraChRes.rows) {
+          if (r.id) challanLockIds.add(String(r.id));
+        }
+      }
+      const sortedChallanIds = Array.from(challanLockIds).sort();
+      if (sortedChallanIds.length > 0) {
+        await client.query(
+          `SELECT id FROM challans WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+          [sortedChallanIds],
+        );
+      }
+
+      // 1. Fetch & lock existing return record
       const existingRes = await client.query(
-        "SELECT * FROM sales_returns WHERE id = $1",
+        "SELECT * FROM sales_returns WHERE id = $1 FOR UPDATE",
         [id],
       );
       if (existingRes.rows.length === 0) {
@@ -4151,53 +5028,497 @@ app.put("/api/sales-returns/:id", async (req, res) => {
         throw err;
       }
       const oldReturn = existingRes.rows[0];
+      if (oldReturn.status === "Cancelled") {
+        const err = new Error(
+          "Cancelled sales return cannot be edited.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
       const oldQty = Number(oldReturn.quantity || 0);
       const oldProduct = oldReturn.product_name;
       const oldBatch = isBatchSpecified(oldReturn.batch_no)
         ? String(oldReturn.batch_no).trim()
         : null;
 
-      // 2. Revert the old return's stock restoration
-      if (oldQty > 0) {
-        await deductStock(oldProduct, oldBatch, oldQty, "Available", client);
-      }
-
-      // 3. Apply the new return's stock restoration
-      const finalBatchNo =
-        batch_no !== undefined ? batch_no : oldReturn.batch_no;
-      const finalProduct = product_name || oldProduct;
-      const cleanFinalBNo = (finalBatchNo || "0").trim();
-
-      if (newQty > 0) {
-        await restoreStock(
-          finalProduct,
-          cleanFinalBNo,
-          newQty,
-          "Available",
-          client,
+      // Enforce approved immutability rule: product & batch cannot be changed via Edit Return.
+      const normProdCmp = (v) => String(v || "").trim().toLowerCase();
+      const normBatchCmp = (v) =>
+        v !== undefined && v !== null && String(v).trim() !== ""
+          ? String(v).trim().toLowerCase()
+          : "0";
+      if (
+        (product_id !== undefined &&
+          product_id !== null &&
+          String(product_id).trim() !== "" &&
+          oldReturn.product_id &&
+          String(product_id).trim() !== String(oldReturn.product_id)) ||
+        (product_name !== undefined &&
+          normProdCmp(product_name) !== "" &&
+          normProdCmp(product_name) !== normProdCmp(oldProduct)) ||
+        (batch_id !== undefined &&
+          batch_id !== null &&
+          String(batch_id).trim() !== "" &&
+          oldReturn.batch_id &&
+          String(batch_id).trim() !== String(oldReturn.batch_id)) ||
+        (batch_no !== undefined &&
+          normBatchCmp(batch_no) !== normBatchCmp(oldBatch))
+      ) {
+        const err = new Error(
+          "Product and batch cannot be changed on an existing sales return. Cancel this return and create a new return instead.",
         );
+        err.statusCode = 409;
+        throw err;
       }
 
-      const batchIdentity = await resolveBatchIdentity(
-        finalProduct,
-        cleanFinalBNo,
-        client,
+      // Determine existing classification and updated linking state
+      const isLegacyUnallocated =
+        !oldReturn.challan_id &&
+        (!oldReturn.return_type ||
+          oldReturn.return_type === "legacy_unallocated");
+
+      const targetReturnType =
+        return_type !== undefined
+          ? return_type
+          : challan_id || sales_id
+            ? "sales_linked"
+            : oldReturn.return_type || "independent";
+
+      const targetChallanId =
+        targetReturnType === "sales_linked"
+          ? challan_id !== undefined
+            ? challan_id
+            : oldReturn.challan_id
+          : null;
+      const targetSalesId =
+        targetReturnType === "sales_linked"
+          ? sales_id !== undefined
+            ? sales_id
+            : oldReturn.sales_id
+          : null;
+
+      // Guard independent returns that already have allocations in sales_return_allocations
+      let existingAllocRows = [];
+      if (await hasReturnAllocationsTable(client)) {
+        const allocRes = await client.query(
+          `SELECT sra.*, c.is_cancelled AS challan_is_cancelled, c.challan_no
+           FROM sales_return_allocations sra
+           LEFT JOIN challans c ON c.id = sra.challan_id
+           WHERE sra.sales_return_id = $1
+           ORDER BY sra.id ASC FOR UPDATE OF sra`,
+          [id],
+        );
+        existingAllocRows = allocRes.rows;
+        if (existingAllocRows.length > 0) {
+          const allocatedTotal = existingAllocRows.reduce(
+            (sum, r) => sum + Number(r.allocated_qty || 0),
+            0,
+          );
+          const anyAllocCancelled = existingAllocRows.some(
+            (r) => Boolean(r.challan_is_cancelled),
+          );
+          const normReqBatch =
+            batch_no !== undefined
+              ? String(batch_no || "0").trim().toLowerCase()
+              : String(oldBatch || "0").trim().toLowerCase();
+          const normReqProd =
+            product_name !== undefined
+              ? String(product_name).trim().toLowerCase()
+              : String(oldProduct || "").trim().toLowerCase();
+
+          if (targetReturnType !== "independent") {
+            const err = new Error(
+              `Cannot change return type because ${allocatedTotal} unit(s) of this return are already allocated to sales/challan(s).`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          if (
+            normReqProd !== String(oldProduct || "").trim().toLowerCase() ||
+            normReqBatch !== String(oldBatch || "0").trim().toLowerCase()
+          ) {
+            const err = new Error(
+              `Cannot change product or batch on a sales return that already has ${allocatedTotal} allocated unit(s).`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          if (anyAllocCancelled && Number(newQty) !== Number(oldQty)) {
+            const err = new Error(
+              `Cannot modify return quantity (${oldQty} -> ${newQty}) because allocated challan(s) have already been cancelled.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          if (Number(newQty) < allocatedTotal) {
+            const err = new Error(
+              `Cannot reduce return quantity (${newQty}) below already allocated quantity (${allocatedTotal}).`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+
+      // Lock old challan if previously linked and forbid modifying/unlinking/reassigning once cancelled
+      let oldChallanRecord = null;
+      if (oldReturn.challan_id) {
+        const oldChRes = await client.query(
+          "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
+          [oldReturn.challan_id],
+        );
+        oldChallanRecord = oldChRes.rows[0] || null;
+        const oldChCancelled = Boolean(
+          oldChallanRecord &&
+            (oldChallanRecord.is_cancelled ||
+              oldChallanRecord.status === "Cancelled"),
+        );
+        if (
+          oldChCancelled &&
+          (targetReturnType !== "sales_linked" ||
+            String(targetChallanId || "") !== String(oldReturn.challan_id) ||
+            (sales_id !== undefined &&
+              sales_id !== null &&
+              String(sales_id) !== String(oldReturn.sales_id || "")) ||
+            newQty !== oldQty ||
+            (product_name !== undefined &&
+              String(product_name).trim().toLowerCase() !==
+                String(oldProduct || "").trim().toLowerCase()) ||
+            (batch_no !== undefined &&
+              String(batch_no || "0").trim().toLowerCase() !==
+                String(oldBatch || "0").trim().toLowerCase()))
+        ) {
+          const err = new Error(
+            `Cannot modify quantity, product/batch, or reassignment of a sales return already linked to cancelled challan ${oldChallanRecord.challan_no}.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      let targetChallan = null;
+      if (targetReturnType === "sales_linked") {
+        if (targetChallanId) {
+          const chRes = await client.query(
+            "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
+            [targetChallanId],
+          );
+          if (chRes.rows.length === 0) {
+            const err = new Error("Target linked challan not found.");
+            err.statusCode = 404;
+            throw err;
+          }
+          targetChallan = chRes.rows[0];
+        } else if (targetSalesId) {
+          const chRes = await client.query(
+            "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
+            [targetSalesId],
+          );
+          if (chRes.rows.length !== 1) {
+            const err = new Error(
+              "Please specify a single active challan_id for a sales-linked return.",
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          targetChallan = chRes.rows[0];
+        } else {
+          const err = new Error(
+            "Sales-linked return requires a valid challan_id.",
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        let targetParentSale = null;
+        if (targetChallan.sales_id) {
+          const sRes = await client.query(
+            "SELECT id, order_no, status FROM sales WHERE id = $1 FOR UPDATE",
+            [targetChallan.sales_id],
+          );
+          targetParentSale = sRes.rows[0] || null;
+        }
+
+        const isTargetChallanCancelled = Boolean(
+          targetChallan.is_cancelled ||
+            targetChallan.status === "Cancelled" ||
+            targetParentSale?.status === "Cancelled",
+        );
+
+        if (isTargetChallanCancelled) {
+          const isResolvingLegacyToCancelled =
+            isLegacyUnallocated && targetReturnType === "sales_linked";
+          const isSameCancelledChallan =
+            String(targetChallan.id) === String(oldReturn.challan_id || "");
+
+          if (!isResolvingLegacyToCancelled && !isSameCancelledChallan) {
+            const err = new Error(
+              `Challan ${targetChallan.challan_no} is already cancelled.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+
+          if (isResolvingLegacyToCancelled) {
+            if (newQty !== oldQty) {
+              const err = new Error(
+                `Cannot change return quantity (${oldQty} -> ${newQty}) when linking a historical return to cancelled challan ${targetChallan.challan_no}.`,
+              );
+              err.statusCode = 409;
+              throw err;
+            }
+            const sameClient =
+              String(targetChallan.customer || "").trim().toLowerCase() ===
+              String(oldReturn.client_name || "").trim().toLowerCase();
+            const sameProd =
+              String(targetChallan.product || "").trim().toLowerCase() ===
+              String(oldProduct || "").trim().toLowerCase();
+            const sameBatch =
+              String(targetChallan.batch_no || "0").trim().toLowerCase() ===
+              String(oldBatch || "0").trim().toLowerCase();
+            if (!sameClient || !sameProd || !sameBatch) {
+              const err = new Error(
+                `Legacy return (${oldReturn.client_name} / ${oldProduct} / Batch ${oldBatch || "0"}) does not match cancelled challan ${targetChallan.challan_no} (${targetChallan.customer} / ${targetChallan.product} / Batch ${targetChallan.batch_no || "0"}).`,
+              );
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+        }
+
+        const activeSrCond = (await hasReturnCancellationColumns(client))
+          ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+          : "";
+        const otherRetRes = await client.query(
+          `SELECT COALESCE(SUM(quantity), 0) AS qty
+           FROM sales_returns
+           WHERE challan_id = $1 AND return_type = 'sales_linked' AND id != $2 ${activeSrCond}`,
+          [targetChallan.id, id],
+        );
+        if (
+          normProdCmp(targetChallan.product) !== normProdCmp(oldProduct) ||
+          normBatchCmp(targetChallan.batch_no) !== normBatchCmp(oldBatch)
+        ) {
+          const err = new Error(
+            "Product and batch cannot be changed on an existing sales return. Cancel this return and create a new return instead.",
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        let otherAllocated = 0;
+        if (await hasReturnAllocationsTable(client)) {
+          const otherAllocRes = await client.query(
+            `SELECT COALESCE(SUM(allocated_qty), 0) AS qty
+             FROM sales_return_allocations
+             WHERE challan_id = $1`,
+            [targetChallan.id],
+          );
+          otherAllocated = Number(otherAllocRes.rows[0]?.qty || 0);
+        }
+        const otherReturned =
+          Number(otherRetRes.rows[0]?.qty || 0) + otherAllocated;
+        const maxAllowed = Math.max(
+          0,
+          Number(targetChallan.quantity || 0) - otherReturned,
+        );
+        if (newQty > maxAllowed) {
+          const err = new Error(
+            `Return quantity (${newQty}) exceeds remaining returnable quantity (${maxAllowed}) for challan ${targetChallan.challan_no}.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      const oldStockCategory = oldChallanRecord?.stock_category || "Available";
+      const requestedBatchNo = targetChallan
+        ? targetChallan.batch_no
+        : batch_no !== undefined
+          ? batch_no
+          : oldReturn.batch_no;
+      const requestedProduct = targetChallan
+        ? targetChallan.product
+        : product_name || oldProduct;
+      const cleanReqBNo = String(requestedBatchNo || "0").trim() || "0";
+      const newStockCategory = targetChallan?.stock_category || "Available";
+
+      const isSameProdAndBatch =
+        String(requestedProduct || "").trim().toLowerCase() ===
+          String(oldProduct || "").trim().toLowerCase() &&
+        cleanReqBNo.toLowerCase() ===
+          String(oldBatch || "0").trim().toLowerCase();
+
+      let finalProduct = requestedProduct;
+      let finalBatchNo = requestedBatchNo;
+      let cleanFinalBNo = cleanReqBNo;
+      let batchIdentity;
+
+      if (targetChallan && targetChallan.product_id && targetChallan.batch_id) {
+        batchIdentity = {
+          productId: targetChallan.product_id,
+          batchId: targetChallan.batch_id,
+        };
+      } else if (!targetChallan && batch_id !== undefined && batch_id !== null && String(batch_id).trim() !== "") {
+        const bRes = await client.query(
+          `SELECT id, product_id, product_name, batch_number
+           FROM batches WHERE id = $1 FOR UPDATE`,
+          [String(batch_id).trim()],
+        );
+        if (bRes.rows.length === 0) {
+          const err = new Error("Selected batch does not exist.");
+          err.statusCode = 404;
+          throw err;
+        }
+        const matchedBatch = bRes.rows[0];
+        if (
+          product_name !== undefined &&
+          String(matchedBatch.product_name || "").trim().toLowerCase() !==
+            String(product_name || "").trim().toLowerCase()
+        ) {
+          const err = new Error(
+            `Selected batch does not belong to product "${product_name}".`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        finalProduct = matchedBatch.product_name;
+        finalBatchNo = matchedBatch.batch_number || "0";
+        cleanFinalBNo = String(finalBatchNo).trim() || "0";
+        batchIdentity = {
+          productId: matchedBatch.product_id,
+          batchId: matchedBatch.id,
+        };
+      } else if (!targetChallan && isSameProdAndBatch && oldReturn.batch_id) {
+        batchIdentity = {
+          productId: oldReturn.product_id,
+          batchId: oldReturn.batch_id,
+        };
+      } else if (!targetChallan && !isSameProdAndBatch) {
+        const matchingBatches = (
+          await client.query(
+            `SELECT id, product_id, product_name, batch_number
+             FROM batches
+             WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))
+               AND LOWER(TRIM(COALESCE(NULLIF(batch_number, ''), '0'))) = LOWER(TRIM($2))
+             ORDER BY id ASC`,
+            [finalProduct, cleanFinalBNo],
+          )
+        ).rows;
+        if (matchingBatches.length === 0) {
+          const err = new Error(
+            `Target product "${finalProduct}" / Batch "${cleanFinalBNo}" does not exist. Select an existing product and batch.`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        if (matchingBatches.length > 1) {
+          const err = new Error(
+            `Multiple batches found for "${finalProduct}" / Batch "${cleanFinalBNo}". Please select the exact batch from suggestions.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        batchIdentity = {
+          productId: matchingBatches[0].product_id,
+          batchId: matchingBatches[0].id,
+        };
+      } else {
+        batchIdentity = await resolveBatchIdentity(finalProduct, cleanFinalBNo, client);
+      }
+
+      const normDateOnly = (val) => {
+        if (!val) return "";
+        if (val instanceof Date && !Number.isNaN(val.getTime())) {
+          return val.toISOString().slice(0, 10);
+        }
+        return String(val).trim().slice(0, 10);
+      };
+      const finalReceiveDate = receive_date || oldReturn.receive_date;
+      const dateChanged =
+        normDateOnly(finalReceiveDate) !== normDateOnly(oldReturn.receive_date);
+
+      const isPhysicalChange =
+        Number(newQty) !== Number(oldQty) ||
+        String(finalProduct || "").trim().toLowerCase() !==
+          String(oldProduct || "").trim().toLowerCase() ||
+        cleanFinalBNo.toLowerCase() !==
+          String(oldBatch || "0").trim().toLowerCase() ||
+        String(newStockCategory || "Available").trim().toLowerCase() !==
+          String(oldStockCategory || "Available").trim().toLowerCase();
+
+      const baseMovRes = await client.query(
+        `SELECT 1 FROM stock_movements
+         WHERE source_type = 'sales_return' AND source_id = $1
+         LIMIT 1`,
+        [String(id)],
       );
+      const hasBaseReturnMovement = baseMovRes.rows.length > 0;
+      const requiresStockAdjustment =
+        isPhysicalChange || (dateChanged && hasBaseReturnMovement);
+
+      const revertNotes = dateChanged
+        ? `Reverted sales return ${id} before edit (moved to ${normDateOnly(finalReceiveDate)}, Qty: ${newQty})`
+        : `Reverted sales return ${id} before edit (updated Qty: ${newQty})`;
+
+      // 2 & 3. Adjust stock ONLY if physical qty/product/batch/category changed or post-cutover date changed
+      if (requiresStockAdjustment) {
+        if (oldQty > 0) {
+          await deductStock(oldProduct, oldBatch, oldQty, oldStockCategory, client, {
+            sourceType: "sales_return_edit_revert",
+            sourceId: id,
+            idempotencyPrefix: cleanEditKey
+              ? `sales_return_edit:${cleanEditKey}:rev`
+              : null,
+            batchId: oldReturn.batch_id,
+            productId: oldReturn.product_id,
+            effectiveDate: oldReturn.receive_date || null,
+            notes: revertNotes,
+            actor: srEditActor,
+          });
+        }
+
+        if (newQty > 0) {
+          await restoreStock(
+            finalProduct,
+            cleanFinalBNo,
+            newQty,
+            newStockCategory,
+            client,
+            {
+              sourceType: "sales_return_edit_add",
+              sourceId: id,
+              idempotencyPrefix: cleanEditKey
+                ? `sales_return_edit:${cleanEditKey}:add`
+                : null,
+              batchId: batchIdentity.batchId,
+              productId: batchIdentity.productId,
+              effectiveDate: finalReceiveDate || null,
+              notes: `Updated sales return ${id}`,
+              actor: srEditActor,
+            },
+          );
+        }
+      }
 
       // 4. Update the sales_returns table
       const result = await client.query(
         `UPDATE sales_returns
-         SET product_id = $1, batch_id = $2, client_name = $3, client_phone = $4, price_category = $5, receive_date = $6,
-             product_name = $7, quantity = $8, batch_no = $9, notes = $10
-         WHERE id = $11
+         SET product_id = $1, batch_id = $2, sales_id = $3, challan_id = $4, challan_no = $5, return_type = $6,
+             client_name = $7, client_phone = $8, price_category = $9, receive_date = $10,
+             product_name = $11, quantity = $12, batch_no = $13, notes = $14
+         WHERE id = $15
          RETURNING *`,
         [
           batchIdentity.productId,
           batchIdentity.batchId,
+          targetChallan ? targetChallan.sales_id || null : null,
+          targetChallan ? targetChallan.id : null,
+          targetChallan ? targetChallan.challan_no : null,
+          targetReturnType,
           client_name || oldReturn.client_name,
           client_phone !== undefined ? client_phone : oldReturn.client_phone,
           price_category || oldReturn.price_category,
-          receive_date || oldReturn.receive_date,
+          finalReceiveDate,
           finalProduct,
           newQty,
           finalBatchNo || null,
@@ -4206,42 +5527,48 @@ app.put("/api/sales-returns/:id", async (req, res) => {
         ],
       );
 
-      await reconcileAllProductStocks(finalProduct, client);
-      if (oldProduct && oldProduct !== finalProduct) {
-        await reconcileAllProductStocks(oldProduct, client);
+      if (requiresStockAdjustment) {
+        await resolveNegativeStock(finalProduct, client, {
+          sourceId: id,
+          actor: srEditActor,
+        });
       }
-      await resolveNegativeStock(finalProduct, client);
 
-      return { updated: result.rows[0], oldReturn };
+      return { updated: result.rows[0], oldReturn, idempotentReplay: false };
     });
 
-    await logAudit(req, {
-      module: "sales_returns",
-      action: "UPDATE",
-      entityType: "sales_return",
-      entityId: updatedReturn.updated.id,
-      entityName: `${updatedReturn.updated.client_name || ""} - ${updatedReturn.updated.product_name || ""}`.trim(),
-      summary: `Updated sales return: ${updatedReturn.updated.quantity} x ${updatedReturn.updated.product_name} from ${updatedReturn.updated.client_name}`,
-      oldData: updatedReturn.oldReturn,
-      newData: updatedReturn.updated,
-    });
+    if (!updatedReturn.idempotentReplay) {
+      await logAudit(req, {
+        module: "sales_returns",
+        action: "UPDATE",
+        entityType: "sales_return",
+        entityId: updatedReturn.updated.id,
+        entityName: `${updatedReturn.updated.client_name || ""} - ${updatedReturn.updated.product_name || ""}`.trim(),
+        summary: `Updated sales return: ${updatedReturn.updated.quantity} x ${updatedReturn.updated.product_name} from ${updatedReturn.updated.client_name}`,
+        oldData: updatedReturn.oldReturn,
+        newData: updatedReturn.updated,
+      });
+    }
 
     res.json(updatedReturn.updated);
   } catch (err) {
-    if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
-    }
-    res.status(err.statusCode || 500).json({ error: err.message });
+    return sendSalesReturnError(res, "PUT /api/sales-returns/:id", err);
   }
 });
 
 app.delete("/api/sales-returns/:id", async (req, res) => {
   const { id } = req.params;
   try {
+    if (!isValidUuid(id)) {
+      const err = new Error("Invalid sales return ID");
+      err.statusCode = 400;
+      throw err;
+    }
+    const srDelActor = resolveActor(req);
     let deletedReturn = null;
     await db.withTransaction(async (client) => {
       const existingRes = await client.query(
-        "SELECT * FROM sales_returns WHERE id = $1",
+        "SELECT * FROM sales_returns WHERE id = $1 FOR UPDATE",
         [id],
       );
       if (existingRes.rows.length === 0) {
@@ -4251,19 +5578,82 @@ app.delete("/api/sales-returns/:id", async (req, res) => {
       }
       const oldReturn = existingRes.rows[0];
       deletedReturn = oldReturn;
+
+      if (oldReturn.status === "Cancelled") {
+        const err = new Error(
+          "Cancelled sales returns cannot be hard-deleted; cancellation history must be preserved.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (await hasReturnAllocationsTable(client)) {
+        const allocCheck = await client.query(
+          `SELECT COUNT(*)::int AS alloc_count, COALESCE(SUM(allocated_qty), 0)::int AS allocated_total
+           FROM sales_return_allocations
+           WHERE sales_return_id = $1`,
+          [id],
+        );
+        const allocCount = Number(allocCheck.rows[0]?.alloc_count || 0);
+        const allocatedTotal = Number(allocCheck.rows[0]?.allocated_total || 0);
+        if (allocatedTotal > 0 || allocCount > 0) {
+          const err = new Error(
+            `Cannot hard-delete sales return because ${allocatedTotal} unit(s) have allocation history.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      const movHistoryCheck = await client.query(
+        `SELECT 1 FROM stock_movements
+         WHERE source_id = $1
+           AND source_type IN ('sales_return', 'sales_return_edit_add', 'sales_return_edit_revert', 'sales_return_cancel_revert', 'sales_return_delete_revert')
+         LIMIT 1`,
+        [String(id)],
+      );
+      if (movHistoryCheck.rows.length > 0) {
+        const err = new Error(
+          "Cannot hard-delete a sales return that has stock movement history. Use Cancel Return to reverse stock safely while keeping audit history.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      let revertStockCategory = "Available";
+      if (oldReturn.challan_id) {
+        const chRes = await client.query(
+          "SELECT id, challan_no, is_cancelled, status, stock_category FROM challans WHERE id = $1 FOR UPDATE",
+          [oldReturn.challan_id],
+        );
+        const linkedCh = chRes.rows[0];
+        if (linkedCh && (linkedCh.is_cancelled || linkedCh.status === "Cancelled")) {
+          const err = new Error(
+            `Cannot delete a sales return whose linked challan (${linkedCh.challan_no}) is already cancelled.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        if (linkedCh?.stock_category) {
+          revertStockCategory = linkedCh.stock_category;
+        }
+      }
+
       const oldQty = Number(oldReturn.quantity || 0);
       const oldProduct = oldReturn.product_name;
       const oldBatch = isBatchSpecified(oldReturn.batch_no)
         ? String(oldReturn.batch_no).trim()
         : null;
 
-      // Deduct stock
+      // Deduct physical balance only when no movement/allocation history existed (legacy pre-cutover cleanup)
       if (oldQty > 0) {
-        await deductStock(oldProduct, oldBatch, oldQty, "Available", client);
+        await deductStock(oldProduct, oldBatch, oldQty, revertStockCategory, client, {
+          skipMovement: true,
+        });
       }
 
       await client.query("DELETE FROM sales_returns WHERE id = $1", [id]);
-      await reconcileAllProductStocks(oldProduct, client);
+      await resolveNegativeStock(oldProduct, client, { sourceId: id, actor: srDelActor, skipMovement: true });
     });
     if (deletedReturn) {
       await logAudit(req, {
@@ -4278,10 +5668,706 @@ app.delete("/api/sales-returns/:id", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
-    if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+    return sendSalesReturnError(res, "DELETE /api/sales-returns/:id", err);
+  }
+});
+
+function sendSalesReturnError(res, routeLabel, err) {
+  if (err && (err.code === "40P01" || err.code === "40001")) {
+    return res.status(409).json({
+      error: "Concurrent update conflict detected; please retry.",
+      code: err.code,
+    });
+  }
+  if (!err?.statusCode || err.statusCode >= 500) {
+    console.error(`${routeLabel} error:`, err);
+  }
+  return res.status(err?.statusCode || 500).json({ error: err?.message || "Unexpected error" });
+}
+
+function parseStrictIsoDateOnly(val) {
+  if (val === undefined || val === null || String(val).trim() === "") {
+    return null;
+  }
+  const s = String(val).trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== mo ||
+    dt.getUTCDate() !== d
+  ) {
+    return false;
+  }
+  return s;
+}
+
+app.post("/api/sales-returns/:id/cancel", async (req, res) => {
+  const { id } = req.params;
+  const { cancelDate, cancel_date, notes, reason, cancel_notes } = req.body || {};
+
+  try {
+    if (!isValidUuid(id)) {
+      const err = new Error("Invalid sales return ID");
+      err.statusCode = 400;
+      throw err;
     }
-    res.status(err.statusCode || 500).json({ error: err.message });
+
+    const rawCancelDate = cancelDate !== undefined ? cancelDate : cancel_date;
+    const parsedCancelDate = parseStrictIsoDateOnly(rawCancelDate);
+    if (parsedCancelDate === false) {
+      const err = new Error("Invalid cancellation date; expected YYYY-MM-DD.");
+      err.statusCode = 400;
+      throw err;
+    }
+    const effectiveCancelDate = parsedCancelDate || getIstDateString();
+    const cleanCancelNotes =
+      String(cancel_notes ?? notes ?? reason ?? "").trim() || null;
+
+    const srCancelActor = resolveActor(req);
+
+    const txResult = await db.withTransaction(async (client) => {
+      if (!(await hasReturnCancellationColumns(client))) {
+        const err = new Error(
+          "Sales return cancellation schema (Milestone 5) is not initialized yet.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // 1. Discover related sales & challan IDs non-locking to enforce canonical lock order:
+      //    sales -> challans -> sales_returns -> sales_return_allocations -> batches
+      const preMetaRes = await client.query(
+        `SELECT id, challan_id, sales_id FROM sales_returns WHERE id = $1`,
+        [id],
+      );
+      if (preMetaRes.rows.length === 0) {
+        const err = new Error("Sales return not found");
+        err.statusCode = 404;
+        throw err;
+      }
+      const preMeta = preMetaRes.rows[0];
+      const hasAllocTable = await hasReturnAllocationsTable(client);
+      const allocPreRows = hasAllocTable
+        ? (
+            await client.query(
+              `SELECT challan_id, sales_id FROM sales_return_allocations WHERE sales_return_id = $1`,
+              [id],
+            )
+          ).rows
+        : [];
+
+      const candChallanIds = Array.from(
+        new Set(
+          [preMeta.challan_id, ...allocPreRows.map((r) => r.challan_id)]
+            .filter((v) => v && isValidUuid(String(v)))
+            .map(String),
+        ),
+      );
+      const chPreRows =
+        candChallanIds.length > 0
+          ? (
+              await client.query(
+                `SELECT id, sales_id FROM challans WHERE id = ANY($1::uuid[])`,
+                [candChallanIds],
+              )
+            ).rows
+          : [];
+      const candSalesIds = Array.from(
+        new Set(
+          [
+            preMeta.sales_id,
+            ...allocPreRows.map((r) => r.sales_id),
+            ...chPreRows.map((r) => r.sales_id),
+          ]
+            .filter((v) => v && isValidUuid(String(v)))
+            .map(String),
+        ),
+      ).sort();
+
+      if (candSalesIds.length > 0) {
+        await client.query(
+          `SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+          [candSalesIds],
+        );
+      }
+      if (candChallanIds.length > 0) {
+        await client.query(
+          `SELECT id FROM challans WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+          [candChallanIds.sort()],
+        );
+      }
+
+      // 2. Lock return row & recheck cancellation state idempotently
+      const retRes = await client.query(
+        `SELECT * FROM sales_returns WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (retRes.rows.length === 0) {
+        const err = new Error("Sales return not found");
+        err.statusCode = 404;
+        throw err;
+      }
+      const oldReturn = retRes.rows[0];
+      if (oldReturn.status === "Cancelled") {
+        return {
+          alreadyCancelled: true,
+          salesReturn: oldReturn,
+          reversedQty: 0,
+        };
+      }
+
+      // 3. Reject if idempotency prefix already exists in stock_movements (defensive guard)
+      const cancelIdemRes = await client.query(
+        `SELECT 1 FROM stock_movements WHERE idempotency_key LIKE $1 LIMIT 1`,
+        [`sales_return_cancel:${id}:%`],
+      );
+      if (cancelIdemRes.rows.length > 0) {
+        const err = new Error(
+          `Conflicting cancellation stock movement already exists for return ${id}.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // 4. Reject if any allocation records exist on this return (both independent and linked)
+      if (hasAllocTable) {
+        const allocRows = (
+          await client.query(
+            `SELECT id, challan_no, allocated_qty
+             FROM sales_return_allocations
+             WHERE sales_return_id = $1
+             ORDER BY id ASC FOR UPDATE`,
+            [id],
+          )
+        ).rows;
+        if (allocRows.length > 0) {
+          const allocTotal = allocRows.reduce(
+            (s, r) => s + Number(r.allocated_qty || 0),
+            0,
+          );
+          const chList = allocRows.map((r) => r.challan_no).join(", ");
+          const msg =
+            oldReturn.return_type === "sales_linked"
+              ? `Cannot cancel linked sales return because unexpected allocation record(s) exist (${chList}).`
+              : `Cannot cancel sales return because ${allocTotal} unit(s) are already allocated to challan(s): ${chList}.`;
+          const err = new Error(msg);
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      // 5. Linked return safeguards against cancelled challan/sale
+      let linkedChallan = null;
+      if (oldReturn.challan_id || oldReturn.return_type === "sales_linked") {
+        if (!oldReturn.challan_id) {
+          const err = new Error(
+            "Cannot safely cancel a sales-linked return with no challan_id association.",
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        const chRes = await client.query(
+          `SELECT * FROM challans WHERE id = $1 FOR UPDATE`,
+          [oldReturn.challan_id],
+        );
+        if (chRes.rows.length === 0) {
+          const err = new Error("Associated delivery challan not found.");
+          err.statusCode = 409;
+          throw err;
+        }
+        linkedChallan = chRes.rows[0];
+        if (linkedChallan.is_cancelled || linkedChallan.status === "Cancelled") {
+          const err = new Error(
+            `Cannot cancel sales return because linked challan ${linkedChallan.challan_no} is already cancelled.`,
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+        if (linkedChallan.sales_id) {
+          const sRes = await client.query(
+            `SELECT id, order_no, status FROM sales WHERE id = $1 FOR UPDATE`,
+            [linkedChallan.sales_id],
+          );
+          if (sRes.rows[0]?.status === "Cancelled") {
+            const err = new Error(
+              `Cannot cancel sales return because parent sales order ${sRes.rows[0].order_no || linkedChallan.sales_id} is already cancelled.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+
+      // 6. Inspect original sales_return IN movement & lock exact target batch
+      const origMovRes = await client.query(
+        `SELECT id, product_id, batch_id, stock_category, quantity
+         FROM stock_movements
+         WHERE source_type = 'sales_return' AND source_id = $1 AND movement_type = 'IN'
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1`,
+        [String(id)],
+      );
+      if (origMovRes.rows.length === 0) {
+        const err = new Error(
+          `Cannot safely cancel return ${id} because its original 'sales_return' stock movement is missing.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      const origMov = origMovRes.rows[0];
+      const revertCategory =
+        oldReturn.return_type === "sales_linked"
+          ? origMov.stock_category
+          : normalizeStockCategory(origMov.stock_category || "Available");
+
+      if (!revertCategory) {
+        const err = new Error(
+          `Cannot safely cancel return ${id} because its historical stock category is missing.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const targetBatchId = oldReturn.batch_id || origMov.batch_id;
+      const targetProductId = oldReturn.product_id || origMov.product_id;
+      if (!targetBatchId || !isValidUuid(String(targetBatchId))) {
+        const err = new Error(
+          `Cannot safely cancel return ${id} because batch identity is missing or invalid.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const batchCheckRes = await client.query(
+        `SELECT id, product_id, product_name, batch_number FROM batches WHERE id = $1 FOR UPDATE`,
+        [targetBatchId],
+      );
+      if (batchCheckRes.rows.length === 0) {
+        const err = new Error(
+          `Cannot safely cancel return ${id} because target batch ${targetBatchId} was not found.`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const cancelQty = Number(oldReturn.quantity || 0);
+      if (!Number.isInteger(cancelQty) || cancelQty <= 0) {
+        const err = new Error("Return quantity is invalid for cancellation.");
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const revertNote =
+        oldReturn.return_type === "sales_linked" && linkedChallan
+          ? `Cancelled sales return ${id} (${linkedChallan.challan_no}, Qty: ${cancelQty})${cleanCancelNotes ? ` - ${cleanCancelNotes}` : ""}`
+          : `Cancelled independent sales return ${id} (Qty: ${cancelQty})${cleanCancelNotes ? ` - ${cleanCancelNotes}` : ""}`;
+
+      // 7. Append compensating OUT movement (preserves original sales_return IN movement)
+      await deductStock(
+        oldReturn.product_name,
+        oldReturn.batch_no,
+        cancelQty,
+        revertCategory,
+        client,
+        {
+          sourceType: "sales_return_cancel_revert",
+          sourceId: id,
+          idempotencyPrefix: `sales_return_cancel:${id}`,
+          batchId: targetBatchId,
+          productId: targetProductId,
+          effectiveDate: effectiveCancelDate,
+          notes: revertNote,
+          actor: srCancelActor,
+        },
+      );
+
+      // 8. Mark return cancelled inside same transaction
+      const updRes = await client.query(
+        `UPDATE sales_returns
+         SET status = 'Cancelled',
+             cancelled_at = NOW(),
+             cancelled_by = $1,
+             cancel_notes = $2
+         WHERE id = $3
+         RETURNING *`,
+        [srCancelActor?.username || srCancelActor?.userId || "System", cleanCancelNotes, id],
+      );
+      const updatedRow = updRes.rows[0];
+
+      await resolveNegativeStock(oldReturn.product_name, client, {
+        sourceId: id,
+        actor: srCancelActor,
+      });
+
+      // 9. Write audit log inside the same DB transaction so audit failure rolls back cleanly
+      await logAudit(req, {
+        client,
+        throwOnError: true,
+        module: "sales_returns",
+        action: "CANCEL",
+        entityType: "sales_return",
+        entityId: id,
+        entityName: `${updatedRow.client_name || ""} - ${updatedRow.product_name || ""}`.trim(),
+        summary: `Cancelled ${updatedRow.return_type} return: ${cancelQty} x ${updatedRow.product_name} from ${updatedRow.client_name}${updatedRow.challan_no ? ` (${updatedRow.challan_no})` : ""}`,
+        oldData: oldReturn,
+        newData: updatedRow,
+      });
+
+      return {
+        alreadyCancelled: false,
+        salesReturn: updatedRow,
+        reversedQty: cancelQty,
+      };
+    });
+
+    res.json({
+      success: true,
+      alreadyCancelled: txResult.alreadyCancelled,
+      salesReturn: txResult.salesReturn,
+      reversedQty: txResult.reversedQty,
+    });
+  } catch (err) {
+    return sendSalesReturnError(res, "POST /api/sales-returns/:id/cancel", err);
+  }
+});
+
+async function hasReturnCancellationColumns(client = db) {
+  const res = await client.query(
+    `SELECT COUNT(*)::int AS cnt
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'sales_returns'
+       AND column_name IN ('status', 'cancelled_at', 'cancelled_by', 'cancel_notes')`,
+  );
+  return Number(res.rows[0]?.cnt || 0) === 4;
+}
+
+async function hasReturnAllocationsTable(client = db) {
+  const res = await client.query(
+    `SELECT to_regclass('public.sales_return_allocations') IS NOT NULL AS exists`,
+  );
+  return Boolean(res.rows[0]?.exists);
+}
+
+/**
+ * Validates and creates an explicit allocation from an existing independent
+ * sales return to an active CH or P challan belonging to a sales order.
+ * NEVER creates stock movements or modifies batches.available_qty.
+ */
+async function allocateIndependentReturnToChallan(
+  client,
+  {
+    salesReturnId,
+    salesId = null,
+    orderNo = null,
+    challanId,
+    allocatedQty,
+    idempotencyKey = null,
+    notes = null,
+  },
+  actor = null,
+) {
+  if (!(await hasReturnAllocationsTable(client))) {
+    const err = new Error(
+      "Return allocation schema (Milestone 4: sales_return_allocations) is not initialized yet.",
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const qty = Number(allocatedQty);
+  if (!Number.isInteger(qty) || qty <= 0) {
+    const err = new Error("Allocation quantity must be a positive whole number.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  if (cleanKey) {
+    const existingByKey = await client.query(
+      "SELECT * FROM sales_return_allocations WHERE idempotency_key = $1",
+      [cleanKey],
+    );
+    if (existingByKey.rows.length > 0) {
+      return { alreadyAllocated: true, allocation: existingByKey.rows[0] };
+    }
+  }
+
+  if (!challanId) {
+    const err = new Error("Target challan_id is required for return allocation.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Canonical lock order: sales -> challans -> sales_returns -> sales_return_allocations
+  // (matches handleCancelSalesOrder to prevent deadlocks under concurrent allocate vs cancel)
+  const chMetaRes = await client.query(
+    "SELECT id, sales_id FROM challans WHERE id = $1",
+    [challanId],
+  );
+  if (chMetaRes.rows.length === 0) {
+    const err = new Error("Target challan not found.");
+    err.statusCode = 404;
+    throw err;
+  }
+  const discoveredSalesId = chMetaRes.rows[0].sales_id;
+  if (!discoveredSalesId) {
+    const err = new Error("Target challan is not linked to a sales order.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const saleRes = await client.query(
+    "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+    [discoveredSalesId],
+  );
+  if (saleRes.rows.length === 0) {
+    const err = new Error("Original sales order not found for target challan.");
+    err.statusCode = 404;
+    throw err;
+  }
+  const sale = saleRes.rows[0];
+
+  const chRes = await client.query(
+    "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
+    [challanId],
+  );
+  if (chRes.rows.length === 0) {
+    const err = new Error("Target challan not found.");
+    err.statusCode = 404;
+    throw err;
+  }
+  const challan = chRes.rows[0];
+
+  // Lock return row and existing allocations after sales & challans
+  const retRes = await client.query(
+    "SELECT * FROM sales_returns WHERE id = $1 FOR UPDATE",
+    [salesReturnId],
+  );
+  if (retRes.rows.length === 0) {
+    const err = new Error("Sales return not found.");
+    err.statusCode = 404;
+    throw err;
+  }
+  const retRow = retRes.rows[0];
+  if (retRow.status === "Cancelled") {
+    const err = new Error(
+      `Sales return ${salesReturnId} is cancelled and cannot be allocated.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (
+    retRow.return_type !== "independent" ||
+    retRow.sales_id !== null ||
+    retRow.challan_id !== null
+  ) {
+    const err = new Error(
+      `Sales return ${salesReturnId} is classified as "${retRow.return_type || "legacy"}" and is not eligible for independent return allocation.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const retAllocRes = await client.query(
+    "SELECT * FROM sales_return_allocations WHERE sales_return_id = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
+    [salesReturnId],
+  );
+  const alreadyAllocatedFromReturn = retAllocRes.rows.reduce(
+    (sum, r) => sum + Number(r.allocated_qty || 0),
+    0,
+  );
+  const remainingUnallocatedReturn = Math.max(
+    0,
+    Number(retRow.quantity || 0) - alreadyAllocatedFromReturn,
+  );
+  if (remainingUnallocatedReturn <= 0 || qty > remainingUnallocatedReturn) {
+    const err = new Error(
+      `Allocation quantity (${qty}) exceeds remaining unallocated return quantity (${remainingUnallocatedReturn}).`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (salesId && String(challan.sales_id) !== String(salesId)) {
+    const err = new Error(
+      `Challan ${challan.challan_no} does not belong to selected sales record (${salesId}).`,
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  if (orderNo && String(sale.order_no || "") !== String(orderNo)) {
+    const err = new Error(
+      `Challan ${challan.challan_no} belongs to order "${sale.order_no || ""}", not "${orderNo}".`,
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  if (challan.is_cancelled || challan.status === "Cancelled" || sale.status === "Cancelled") {
+    const err = new Error(
+      `Cannot allocate independent return to cancelled challan/order (${challan.challan_no}).`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // 4. Reject duplicate allocation of this return to the same challan
+  if (retAllocRes.rows.some((r) => String(r.challan_id) === String(challan.id))) {
+    const err = new Error(
+      `Sales return ${salesReturnId} already has an allocation to challan ${challan.challan_no}.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // 5. Strict exact product and batch verification (never fuzzy)
+  const normProd = (v) => String(v || "").trim().toLowerCase();
+  const normBatch = (v) =>
+    v !== undefined && v !== null && String(v).trim() !== ""
+      ? String(v).trim().toLowerCase()
+      : "0";
+
+  if (
+    (retRow.product_id && challan.product_id && String(retRow.product_id) !== String(challan.product_id)) ||
+    normProd(retRow.product_name) !== normProd(challan.product)
+  ) {
+    const err = new Error(
+      `Product mismatch: return is for "${retRow.product_name}" while challan ${challan.challan_no} is for "${challan.product}".`,
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (
+    (retRow.batch_id && challan.batch_id && String(retRow.batch_id) !== String(challan.batch_id)) ||
+    normBatch(retRow.batch_no) !== normBatch(challan.batch_no)
+  ) {
+    const err = new Error(
+      `Batch mismatch: return is for batch "${normBatch(retRow.batch_no)}" while challan ${challan.challan_no} is for batch "${normBatch(challan.batch_no)}".`,
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 6. Verify remaining eligible sold quantity on target challan after existing linked returns & allocations
+  const activeSrCond = (await hasReturnCancellationColumns(client))
+    ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+    : "";
+  const chLinkedRes = await client.query(
+    `SELECT id, quantity FROM sales_returns
+     WHERE challan_id = $1 AND return_type = 'sales_linked' ${activeSrCond}
+     ORDER BY id ASC FOR UPDATE`,
+    [challan.id],
+  );
+  const chAllocRes = await client.query(
+    `SELECT id, allocated_qty FROM sales_return_allocations
+     WHERE challan_id = $1
+     ORDER BY id ASC FOR UPDATE`,
+    [challan.id],
+  );
+  const linkedOnChallan = chLinkedRes.rows.reduce(
+    (sum, r) => sum + Number(r.quantity || 0),
+    0,
+  );
+  const allocOnChallan = chAllocRes.rows.reduce(
+    (sum, r) => sum + Number(r.allocated_qty || 0),
+    0,
+  );
+  const remainingEligibleOnChallan = Math.max(
+    0,
+    Number(challan.quantity || 0) - linkedOnChallan - allocOnChallan,
+  );
+  if (qty > remainingEligibleOnChallan) {
+    const err = new Error(
+      `Allocation quantity (${qty}) exceeds remaining eligible quantity (${remainingEligibleOnChallan}) for challan ${challan.challan_no}.`,
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const insRes = await client.query(
+    `INSERT INTO sales_return_allocations
+       (sales_return_id, sales_id, challan_id, challan_no, product_id, batch_id, allocated_qty, idempotency_key, notes, allocated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     RETURNING *`,
+    [
+      retRow.id,
+      sale.id,
+      challan.id,
+      challan.challan_no,
+      retRow.product_id || challan.product_id || null,
+      retRow.batch_id || challan.batch_id || null,
+      qty,
+      cleanKey,
+      notes ? String(notes).trim() : null,
+      actor?.actorName || null,
+    ],
+  );
+
+  return {
+    alreadyAllocated: false,
+    allocation: insRes.rows[0],
+    orderNo: sale.order_no,
+    challanNo: challan.challan_no,
+    remainingIndependentQty: remainingUnallocatedReturn - qty,
+  };
+}
+
+app.post("/api/sales-returns/:id/allocate", async (req, res) => {
+  const { id } = req.params;
+  const {
+    sales_id,
+    salesId,
+    order_no,
+    orderNo,
+    challan_id,
+    challanId,
+    allocated_qty,
+    allocatedQty,
+    idempotency_key,
+    idempotencyKey,
+    notes,
+  } = req.body || {};
+
+  const actor = resolveActor(req);
+  try {
+    const result = await db.withTransaction((client) =>
+      allocateIndependentReturnToChallan(
+        client,
+        {
+          salesReturnId: id,
+          salesId: sales_id || salesId || null,
+          orderNo: order_no || orderNo || null,
+          challanId: challan_id || challanId,
+          allocatedQty: allocated_qty !== undefined ? allocated_qty : allocatedQty,
+          idempotencyKey: idempotency_key || idempotencyKey || null,
+          notes: notes !== undefined ? notes : null,
+        },
+        actor,
+      ),
+    );
+
+    if (!result.alreadyAllocated) {
+      await logAudit(req, {
+        module: "sales_returns",
+        action: "ALLOCATE",
+        entityType: "sales_return_allocation",
+        entityId: result.allocation.id,
+        entityName: `${result.challanNo} (${result.allocation.allocated_qty} qty)`,
+        summary: `Allocated ${result.allocation.allocated_qty} qty of independent return ${id} to order ${result.orderNo || result.allocation.sales_id} / challan ${result.challanNo}`,
+        newData: result.allocation,
+      });
+    }
+
+    res.json({ success: true, ...result });
+  } catch (err) {
+    return sendSalesReturnError(res, "POST /api/sales-returns/:id/allocate", err);
   }
 });
 
@@ -4293,45 +6379,80 @@ app.get("/api/challans", async (req, res) => {
     );
     const challans = result.rows;
 
+    const activeSrCond = (await hasReturnCancellationColumns(db))
+      ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+      : "";
     const returnsRes = await db.query(
-      "SELECT client_name, product_name, batch_no, quantity FROM sales_returns",
+      `SELECT id, challan_id, sales_id, return_type, quantity FROM sales_returns WHERE return_type = 'sales_linked' ${activeSrCond}`,
     );
-    const returns = returnsRes.rows;
 
-    const returnsByKey = new Map();
-    for (const r of returns) {
-      const key = `${r.client_name}||${r.product_name}||${r.batch_no || "0"}`;
-      returnsByKey.set(
-        key,
-        (returnsByKey.get(key) || 0) + Number(r.quantity || 0),
+    const directReturnedByChallanId = new Map();
+    const saleUnassignedBySalesId = new Map();
+    for (const r of returnsRes.rows) {
+      const q = Number(r.quantity || 0);
+      if (r.challan_id) {
+        directReturnedByChallanId.set(
+          String(r.challan_id),
+          (directReturnedByChallanId.get(String(r.challan_id)) || 0) + q,
+        );
+      } else if (r.sales_id) {
+        saleUnassignedBySalesId.set(
+          String(r.sales_id),
+          (saleUnassignedBySalesId.get(String(r.sales_id)) || 0) + q,
+        );
+      }
+    }
+
+    if (await hasReturnAllocationsTable(db)) {
+      const allocsRes = await db.query(
+        "SELECT challan_id, allocated_qty FROM sales_return_allocations",
       );
+      for (const a of allocsRes.rows) {
+        const q = Number(a.allocated_qty || 0);
+        if (a.challan_id && q > 0) {
+          directReturnedByChallanId.set(
+            String(a.challan_id),
+            (directReturnedByChallanId.get(String(a.challan_id)) || 0) + q,
+          );
+        }
+      }
     }
 
     const sortedChallans = [...challans].sort((a, b) => {
       const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
       const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
       if (dateA !== dateB) return dateA - dateB;
-      const idA = a.id ? String(a.id) : "";
-      const idB = b.id ? String(b.id) : "";
-      return idA.localeCompare(idB);
+      return String(a.id || "").localeCompare(String(b.id || ""));
     });
-    const distributedReturnsByKey = new Map();
 
+    const consumedSaleReturns = new Map();
     for (const c of sortedChallans) {
-      const key = `${c.customer}||${c.product}||${c.batch_no || "0"}`;
-      const totalReturns = returnsByKey.get(key) || 0;
-      const alreadyDistributed = distributedReturnsByKey.get(key) || 0;
-      const remainingReturns = Math.max(0, totalReturns - alreadyDistributed);
-
+      const directRet = directReturnedByChallanId.get(String(c.id)) || 0;
       if (c.is_cancelled) {
         const absorbed =
           Number(c.quantity || 0) - Number(c.restored_qty ?? c.quantity);
-        c.returned_qty = absorbed;
-        distributedReturnsByKey.set(key, alreadyDistributed + absorbed);
+        c.returned_qty = Math.max(0, absorbed);
+        const saleExtra = Math.max(0, absorbed - directRet);
+        if (c.sales_id && saleExtra > 0) {
+          consumedSaleReturns.set(
+            String(c.sales_id),
+            (consumedSaleReturns.get(String(c.sales_id)) || 0) + saleExtra,
+          );
+        }
       } else {
-        const toAbsorb = Math.min(Number(c.quantity || 0), remainingReturns);
-        c.returned_qty = toAbsorb;
-        distributedReturnsByKey.set(key, alreadyDistributed + toAbsorb);
+        const saleTotal = c.sales_id
+          ? saleUnassignedBySalesId.get(String(c.sales_id)) || 0
+          : 0;
+        const saleConsumed = c.sales_id
+          ? consumedSaleReturns.get(String(c.sales_id)) || 0
+          : 0;
+        const saleRemaining = Math.max(0, saleTotal - saleConsumed);
+        const qtyCap = Number(c.quantity || 0);
+        const takeSale = Math.min(Math.max(0, qtyCap - directRet), saleRemaining);
+        if (c.sales_id && takeSale > 0) {
+          consumedSaleReturns.set(String(c.sales_id), saleConsumed + takeSale);
+        }
+        c.returned_qty = Math.min(qtyCap, directRet + takeSale);
       }
     }
 
@@ -4351,11 +6472,30 @@ app.post("/api/challans", async (req, res) => {
     status = "Pending",
   } = req.body;
   try {
+    if (!sales_id) {
+      const err = new Error("sales_id is required.");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (
+      typeof quantity !== "number" ||
+      !Number.isFinite(quantity) ||
+      !Number.isInteger(quantity) ||
+      quantity <= 0
+    ) {
+      const err = new Error("Challan quantity must be a positive integer.");
+      err.statusCode = 400;
+      throw err;
+    }
+    const reqQty = quantity;
+
     const createdChallan = await db.withTransaction(async (client) => {
-      // Get Sale info
-      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
-        sales_id,
-      ]);
+      // 1. Lock the parent Sale row so concurrent challan requests serialize safely
+      const saleRes = await client.query(
+        "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+        [sales_id],
+      );
       if (saleRes.rows.length === 0) {
         const err = new Error("Sale record not found");
         err.statusCode = 404;
@@ -4363,15 +6503,87 @@ app.post("/api/challans", async (req, res) => {
       }
       const sale = saleRes.rows[0];
 
+      if (sale.status === "Cancelled") {
+        const err = new Error(
+          "Cannot generate challan for a cancelled sales order.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // 2. Fetch and lock all challans for this sale
+      const challansRes = await client.query(
+        "SELECT id, challan_no, quantity, status, is_cancelled FROM challans WHERE sales_id = $1 ORDER BY id ASC FOR UPDATE",
+        [sales_id],
+      );
+      const activeChallans = challansRes.rows.filter(
+        (ch) => !ch.is_cancelled && ch.status !== "Cancelled",
+      );
+
+      // 3. Reject duplicate active pending P-xxxx challan for the same sale
+      if (status === "Pending") {
+        const hasActivePendingP = activeChallans.some(
+          (ch) =>
+            ch.challan_no &&
+            ch.challan_no.startsWith("P-") &&
+            ch.status === "Pending",
+        );
+        if (hasActivePendingP) {
+          const err = new Error(
+            "An active pending challan already exists for this sale.",
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      // 4. Compute remaining unhandled quantity without double-counting delivered or cancelled quantities
+      const deliveredInActiveChallans = activeChallans
+        .filter((ch) => ch.status === "Delivered")
+        .reduce((sum, ch) => sum + Number(ch.quantity || 0), 0);
+      const effectiveDeliveredQty = Math.max(
+        Number(sale.delivered_qty || 0),
+        deliveredInActiveChallans,
+      );
+      const cancelledQty = Math.max(0, Number(sale.cancelled_qty || 0));
+      const activeNonDeliveredChallanQty = activeChallans
+        .filter((ch) => ch.status !== "Delivered")
+        .reduce((sum, ch) => sum + Number(ch.quantity || 0), 0);
+
+      const remainingUnhandledQty = Math.max(
+        0,
+        Number(sale.ordered_qty || 0) -
+          effectiveDeliveredQty -
+          cancelledQty -
+          activeNonDeliveredChallanQty,
+      );
+
+      if (remainingUnhandledQty <= 0) {
+        const err = new Error(
+          "No remaining pending quantity available for this sales order.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (reqQty > remainingUnhandledQty) {
+        const err = new Error(
+          `Requested quantity (${reqQty}) exceeds remaining unhandled quantity (${remainingUnhandledQty}).`,
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
       // Generate challan number: CH-xxxx for immediate, P-xxxx for pending
       let challanNo;
       if (status === "Pending") {
-        const existingCH = await client.query(
-          "SELECT challan_no FROM challans WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE ORDER BY id ASC LIMIT 1",
-          [sales_id],
+        const existingCH = activeChallans.find(
+          (ch) =>
+            ch.challan_no &&
+            (ch.challan_no.startsWith("CH-") || ch.challan_no.startsWith("CH")),
         );
-        if (existingCH.rows.length > 0) {
-          const candidate = existingCH.rows[0].challan_no.replace(/^CH-?/, "P-");
+        if (existingCH) {
+          const candidate = existingCH.challan_no.replace(/^CH-?/, "P-");
           const candidateExists = await client.query(
             "SELECT 1 FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE",
             [candidate],
@@ -4407,7 +6619,7 @@ app.post("/api/challans", async (req, res) => {
           sale.client_phone,
           sale.product,
           effectiveBatchNo,
-          quantity,
+          reqQty,
           status,
           notes,
           stock_category,
@@ -4440,9 +6652,34 @@ app.put("/api/challans/deliver/:id", async (req, res) => {
   const { id } = req.params;
   try {
     const result = await db.withTransaction(async (client) => {
-      // 1. Fetch Challan
+      // Discover parent sale first so we lock sales -> challans in canonical order
+      const chMetaRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE id = $1",
+        [id],
+      );
+      if (chMetaRes.rows.length === 0) {
+        const err = new Error("Challan not found");
+        err.statusCode = 404;
+        throw err;
+      }
+
+      let sale = null;
+      if (chMetaRes.rows[0].sales_id) {
+        const saleRes = await client.query(
+          "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+          [chMetaRes.rows[0].sales_id],
+        );
+        if (saleRes.rows.length === 0) {
+          const err = new Error("Associated Sale record not found.");
+          err.statusCode = 404;
+          throw err;
+        }
+        sale = saleRes.rows[0];
+      }
+
+      // Fetch & lock Challan
       const challanRes = await client.query(
-        "SELECT * FROM challans WHERE id = $1",
+        "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
         [id],
       );
       if (challanRes.rows.length === 0) {
@@ -4452,74 +6689,71 @@ app.put("/api/challans/deliver/:id", async (req, res) => {
       }
       const challan = challanRes.rows[0];
 
+      if (challan.is_cancelled || challan.status === "Cancelled") {
+        const err = new Error("Cannot deliver a cancelled challan.");
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (challan.status === "Delivered") {
+        const err = new Error("Challan is already delivered.");
+        err.statusCode = 409;
+        throw err;
+      }
+
       if (challan.status !== "Pending" && challan.status !== "Confirmed") {
-        const err = new Error("Challan is already delivered or cancelled.");
+        const err = new Error("Challan is not in a deliverable state.");
         err.statusCode = 400;
         throw err;
       }
 
-      // 2. Fetch Sale
-      const saleRes = await client.query("SELECT * FROM sales WHERE id = $1", [
-        challan.sales_id,
-      ]);
-      if (saleRes.rows.length === 0) {
+      if (!sale && challan.sales_id) {
+        const saleRes = await client.query(
+          "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+          [challan.sales_id],
+        );
+        if (saleRes.rows.length === 0) {
+          const err = new Error("Associated Sale record not found.");
+          err.statusCode = 404;
+          throw err;
+        }
+        sale = saleRes.rows[0];
+      }
+      if (!sale) {
         const err = new Error("Associated Sale record not found.");
         err.statusCode = 404;
         throw err;
       }
-      const sale = saleRes.rows[0];
-
-      const quantityToDeliver = Number(challan.quantity || 0);
-      if (quantityToDeliver <= 0) {
-        await client.query("DELETE FROM challans WHERE id = $1", [id]);
-        return { success: true, message: "Removed 0 quantity challan item" };
-      }
-      const stockCategory = challan.stock_category || "Available";
-      const productName = challan.product;
-      const batchNo = challan.batch_no;
-
-      const lastBatchNo = batchNo;
-
-      // 4. Update Sale quantities and status
-      const newDeliveredQty =
-        Number(sale.delivered_qty || 0) + quantityToDeliver;
-      const newPendingQty = Math.max(
-        0,
-        Number(sale.pending_qty || 0) - quantityToDeliver,
-      );
-      let newStatus = "Pending";
-      if (newDeliveredQty >= Number(sale.ordered_qty)) {
-        newStatus = "Delivered";
-      } else if (newDeliveredQty > 0) {
-        newStatus = "Partial";
+      if (sale.status === "Cancelled") {
+        const err = new Error("Cannot deliver a challan for a cancelled sales order.");
+        err.statusCode = 409;
+        throw err;
       }
 
-      await client.query(
-        `UPDATE sales 
-         SET delivered_qty = $1, pending_qty = $2, status = $3, updated_at = CURRENT_TIMESTAMP 
-         WHERE id = $4`,
-        [newDeliveredQty, newPendingQty, newStatus, sale.id],
+      const deliveryOutcome = await validateAndDeliverChallan(
+        client,
+        sale,
+        challan,
       );
-
-      // 5. Update Challan status to Delivered
-      await client.query(
-        `UPDATE challans SET status = 'Delivered', batch_no = $1 WHERE id = $2`,
-        [lastBatchNo || batchNo || "0", id],
-      );
-
-      return { success: true, challan };
+      return {
+        success: true,
+        challan,
+        removedEmpty: deliveryOutcome.removedEmpty,
+      };
     });
 
-    await logAudit(req, {
-      module: "challans",
-      action: "DELIVER",
-      entityType: "challan",
-      entityId: id,
-      entityName: `${result.challan.challan_no || ""} - ${result.challan.customer || ""} (${result.challan.product || ""})`.trim(),
-      summary: `Delivered challan ${result.challan.challan_no}: ${result.challan.quantity} x ${result.challan.product} for ${result.challan.customer}`,
-      oldData: { status: result.challan.status },
-      newData: { status: "Delivered" },
-    });
+    if (result.challan && !result.removedEmpty) {
+      await logAudit(req, {
+        module: "challans",
+        action: "DELIVER",
+        entityType: "challan",
+        entityId: id,
+        entityName: `${result.challan.challan_no || ""} - ${result.challan.customer || ""} (${result.challan.product || ""})`.trim(),
+        summary: `Delivered challan ${result.challan.challan_no}: ${result.challan.quantity} x ${result.challan.product} for ${result.challan.customer}`,
+        oldData: { status: result.challan.status },
+        newData: { status: "Delivered" },
+      });
+    }
 
     res.json({ success: true });
   } catch (err) {
@@ -4565,7 +6799,7 @@ app.put("/api/challans/:id", async (req, res) => {
           .json({ error: "Delivered challans are read-only." });
       }
     }
-    if (challan.is_cancelled) {
+    if (challan.is_cancelled || challan.status === "Cancelled") {
       return res
         .status(400)
         .json({ error: "Cancelled challans cannot be edited." });
@@ -4629,29 +6863,31 @@ app.put("/api/challans/:id", async (req, res) => {
   }
 });
 
-async function handleOrderGroupUpdate(orderIdentifier, body, client) {
+async function handleOrderGroupUpdate(orderIdentifier, body, client, actor = null) {
   let { customer, client_name, client_phone, date, items = [] } = body;
   const finalCustomer = customer || client_name;
 
   let salesRes = await client.query(
-    "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC",
+    "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC FOR UPDATE",
     [orderIdentifier],
   );
 
   if (salesRes.rows.length === 0) {
     const pChallanRes = await client.query(
-      "SELECT DISTINCT sales_id FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE",
+      "SELECT sales_id FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE ORDER BY id ASC FOR UPDATE",
       [orderIdentifier],
     );
-    const salesIds = pChallanRes.rows.map((r) => r.sales_id).filter(Boolean);
+    const salesIds = Array.from(
+      new Set(pChallanRes.rows.map((r) => r.sales_id).filter(Boolean)),
+    );
     if (salesIds.length > 0) {
       salesRes = await client.query(
-        "SELECT * FROM sales WHERE id = ANY($1::uuid[]) AND status != 'Cancelled' ORDER BY created_at ASC, id ASC",
+        "SELECT * FROM sales WHERE id = ANY($1::uuid[]) AND status != 'Cancelled' ORDER BY created_at ASC, id ASC FOR UPDATE",
         [salesIds],
       );
       if (salesRes.rows.length > 0 && salesRes.rows[0].order_no) {
         const fullOrderRes = await client.query(
-          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC",
+          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC FOR UPDATE",
           [salesRes.rows[0].order_no],
         );
         if (fullOrderRes.rows.length > 0) {
@@ -4668,12 +6904,12 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       );
     if (isUuid) {
       const saleById = await client.query(
-        "SELECT * FROM sales WHERE id = $1",
+        "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
         [orderIdentifier],
       );
       if (saleById.rows.length > 0 && saleById.rows[0].order_no) {
         salesRes = await client.query(
-          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC",
+          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' ORDER BY created_at ASC, id ASC FOR UPDATE",
           [saleById.rows[0].order_no],
         );
         if (salesRes.rows.length === 0) salesRes = saleById;
@@ -4683,7 +6919,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
   if (salesRes.rows.length === 0) {
     salesRes = await client.query(
-      "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC",
+      "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
       [orderIdentifier],
     );
   }
@@ -4716,7 +6952,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       ? client_phone
       : existingSales[0].client_phone || "";
   const finalDate =
-    date || existingSales[0].order_date || new Date().toISOString().slice(0, 10);
+    date || existingSales[0].order_date || getIstDateString();
 
   if (finalCustomer) {
     await client.query(
@@ -4727,7 +6963,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
   const salesIds = existingSales.map((s) => s.id);
   const allLinkedChallansRes = await client.query(
-    "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC",
+    "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
     [salesIds],
   );
   const allLinkedChallans = allLinkedChallansRes.rows;
@@ -4981,11 +7217,35 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
     if (matchedSale) {
       const deliveredQty = deliveredMap.get(matchedSale.id) || 0;
       const newQty = Number(item.quantity || 0);
+      if (!Number.isFinite(newQty) || !Number.isInteger(newQty) || newQty <= 0) {
+        const err = new Error(
+          `Quantity must be a positive integer for ${matchedSale.product}.`,
+        );
+        err.statusCode = 400;
+        throw err;
+      }
       if (newQty < deliveredQty) {
         const err = new Error(
           `Quantity cannot be reduced below the delivered quantity (${deliveredQty}) for ${matchedSale.product}.`,
         );
         err.statusCode = 400;
+        throw err;
+      }
+      const activeSrCond = (await hasReturnCancellationColumns(client))
+        ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+        : "";
+      const linkedRetRes = await client.query(
+        `SELECT COALESCE(SUM(quantity), 0) AS returned_qty
+         FROM sales_returns
+         WHERE sales_id = $1 AND return_type = 'sales_linked' ${activeSrCond}`,
+        [matchedSale.id],
+      );
+      const linkedReturnedQty = Number(linkedRetRes.rows?.[0]?.returned_qty || 0);
+      if (linkedReturnedQty > 0 && newQty < linkedReturnedQty) {
+        const err = new Error(
+          `Quantity cannot be reduced below the returned quantity (${linkedReturnedQty}) for ${matchedSale.product}.`,
+        );
+        err.statusCode = 409;
         throw err;
       }
       if (
@@ -5035,7 +7295,8 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         throw err;
       }
 
-      const oldQty = Number(s.ordered_qty || 0);
+      const oldCancelledQty = Number(s.cancelled_qty || 0);
+      const oldQty = Math.max(0, Number(s.ordered_qty || 0) - oldCancelledQty);
       if (oldQty > 0) {
         await restoreStock(
           s.product,
@@ -5043,8 +7304,21 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           oldQty,
           s.stock_category || "Available",
           client,
+          {
+            sourceType: "order_group_remove_restore",
+            sourceId: s.id,
+            batchId: s.batch_id || null,
+            productId: s.product_id || null,
+            effectiveDate: finalDate,
+            notes: `Order ${parentOrderNo} line removal`,
+            actor,
+          },
         );
-        await resolveNegativeStock(s.product, client);
+        await resolveNegativeStock(s.product, client, {
+          sourceId: s.id,
+          effectiveDate: finalDate,
+          actor,
+        });
       }
       await client.query(
         "DELETE FROM challans WHERE sales_id = $1 AND status != 'Delivered'",
@@ -5105,6 +7379,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
     if (matchedSale) {
       const deliveredQty = deliveredMap.get(matchedSale.id) || 0;
       const oldOrderedQty = Number(matchedSale.ordered_qty || 0);
+      const oldCancelledQty = Number(matchedSale.cancelled_qty || 0);
       const oldProduct = (matchedSale.product || "").trim();
       const productChanged = prodName.toLowerCase() !== oldProduct.toLowerCase();
 
@@ -5114,8 +7389,11 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
       const poolKey = `${prodName.trim().toLowerCase()}||${(batchNo || "0").trim().toLowerCase()}||${updateCol}`;
 
-      // 1. Restore stock previously deducted for the undelivered portion of this sale
-      const oldUndeliveredQty = Math.max(0, oldOrderedQty - deliveredQty);
+      // 1. Restore stock previously deducted for the undelivered, non-cancelled portion of this sale
+      const oldUndeliveredQty = Math.max(
+        0,
+        oldOrderedQty - deliveredQty - oldCancelledQty,
+      );
       if (oldUndeliveredQty > 0) {
         const oldStockCat = matchedSale.stock_category || stockCat;
         let oldUpdateCol = "available_qty";
@@ -5129,9 +7407,22 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           oldUndeliveredQty,
           oldStockCat,
           client,
+          {
+            sourceType: "order_group_edit_restore",
+            sourceId: matchedSale.id,
+            batchId: matchedSale.batch_id || null,
+            productId: matchedSale.product_id || null,
+            effectiveDate: finalDate,
+            notes: `Order ${parentOrderNo} group edit restore`,
+            actor,
+          },
         );
         if (productChanged) {
-          await resolveNegativeStock(oldProduct, client);
+          await resolveNegativeStock(oldProduct, client, {
+            sourceId: matchedSale.id,
+            effectiveDate: finalDate,
+            actor,
+          });
         }
         if (runningStockMap.has(oldPoolKey)) {
           runningStockMap.set(oldPoolKey, runningStockMap.get(oldPoolKey) + oldUndeliveredQty);
@@ -5141,7 +7432,11 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       // 1b. If duplicate rows were consolidated into this line, restore and remove secondary rows first
       const extraMerged = extraMergedSalesByItemIndex.get(idx) || [];
       for (const extraSale of extraMerged) {
-        const extraOrderedQty = Number(extraSale.ordered_qty || 0);
+        const extraCancelledQty = Number(extraSale.cancelled_qty || 0);
+        const extraOrderedQty = Math.max(
+          0,
+          Number(extraSale.ordered_qty || 0) - extraCancelledQty,
+        );
         if (extraOrderedQty > 0) {
           const extraStockCat = extraSale.stock_category || stockCat;
           let extraUpdateCol = "available_qty";
@@ -5155,8 +7450,21 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
             extraOrderedQty,
             extraStockCat,
             client,
+            {
+              sourceType: "order_group_merge_restore",
+              sourceId: extraSale.id,
+              batchId: extraSale.batch_id || null,
+              productId: extraSale.product_id || null,
+              effectiveDate: finalDate,
+              notes: `Order ${parentOrderNo} duplicate line merge`,
+              actor,
+            },
           );
-          await resolveNegativeStock(extraSale.product, client);
+          await resolveNegativeStock(extraSale.product, client, {
+            sourceId: extraSale.id,
+            effectiveDate: finalDate,
+            actor,
+          });
           if (runningStockMap.has(extraPoolKey)) {
             runningStockMap.set(
               extraPoolKey,
@@ -5183,7 +7491,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
           bParams.push(batchNo);
         }
-        bQuery += " ORDER BY date ASC, id ASC";
+        bQuery += " ORDER BY date ASC, id ASC FOR UPDATE";
 
         const batchesResult = await client.query(bQuery, bParams);
         totalAvailable = batchesResult.rows.reduce(
@@ -5193,7 +7501,14 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       }
 
       // 3. Compute fulfillable (CH-) and pending (P-) quantities based on available stock
-      const newPendingQty = Math.max(0, newRequestedQty - deliveredQty);
+      const effectiveCancelledQty = Math.min(
+        oldCancelledQty,
+        Math.max(0, newRequestedQty - deliveredQty),
+      );
+      const newPendingQty = Math.max(
+        0,
+        newRequestedQty - deliveredQty - effectiveCancelledQty,
+      );
       const fulfillableQty = Math.min(newPendingQty, Math.max(0, totalAvailable));
       const pDraftQty = Math.max(0, newPendingQty - fulfillableQty);
 
@@ -5208,14 +7523,27 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           newPendingQty,
           stockCat,
           client,
+          {
+            sourceType: "order_group_edit_deduct",
+            sourceId: matchedSale.id,
+            effectiveDate: finalDate,
+            notes: `Order ${parentOrderNo} group edit deduction`,
+            actor,
+          },
         );
       }
-      await resolveNegativeStock(prodName, client);
+      await resolveNegativeStock(prodName, client, {
+        sourceId: matchedSale.id,
+        effectiveDate: finalDate,
+        actor,
+      });
 
       // 5. Update Sale record
       let newStatus = matchedSale.status === "Confirmed" ? "Confirmed" : "Pending";
-      if (newRequestedQty === deliveredQty) {
+      if (newPendingQty === 0 && deliveredQty > 0) {
         newStatus = "Delivered";
+      } else if (newPendingQty === 0 && effectiveCancelledQty > 0) {
+        newStatus = "Cancelled";
       } else if (deliveredQty > 0 || (pDraftQty > 0 && fulfillableQty > 0)) {
         newStatus = "Partial";
       }
@@ -5241,17 +7569,18 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
       const updateSaleRes = await client.query(
         `UPDATE sales SET 
           customer = $1, client_phone = $2, product = $3, 
-          ordered_qty = $4, pending_qty = $5, total_price = $6, 
-          batch_no = COALESCE($7, batch_no), stock_category = $8, 
-          remarks = $9, status = $10, order_date = $11,
-          product_id = $12, batch_id = $13, updated_at = CURRENT_TIMESTAMP 
-         WHERE id = $14 RETURNING *`,
+          ordered_qty = $4, pending_qty = $5, cancelled_qty = $6, total_price = $7,
+          batch_no = COALESCE($8, batch_no), stock_category = $9,
+          remarks = $10, status = $11, order_date = $12,
+          product_id = $13, batch_id = $14, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $15 RETURNING *`,
         [
           finalCustomer,
           finalPhone,
           prodName,
           newRequestedQty,
           newPendingQty,
+          effectiveCancelledQty,
           totalPrice,
           effectiveBatchNo,
           stockCat,
@@ -5426,7 +7755,7 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
           bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
           bParams.push(batchNo);
         }
-        bQuery += " ORDER BY date ASC, id ASC";
+        bQuery += " ORDER BY date ASC, id ASC FOR UPDATE";
 
         const batchesResult = await client.query(bQuery, bParams);
         totalAvailable = batchesResult.rows.reduce(
@@ -5443,6 +7772,8 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
       runningStockMap.set(poolKey, totalAvailable - newRequestedQty);
 
+      const newSaleId = uid();
+
       // Deduct stock transactionally exactly once
       const actualBatchNo = await deductStock(
         prodName,
@@ -5450,8 +7781,20 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
         newRequestedQty,
         stockCat,
         client,
+        {
+          sourceType: "sale_create",
+          sourceId: newSaleId,
+          idempotencyPrefix: `sale_create:${newSaleId}`,
+          effectiveDate: finalDate,
+          notes: `Order ${parentOrderNo} new item`,
+          actor,
+        },
       );
-      await resolveNegativeStock(prodName, client);
+      await resolveNegativeStock(prodName, client, {
+        sourceId: newSaleId,
+        effectiveDate: finalDate,
+        actor,
+      });
 
       const rate = Number(item.rate || 0);
       const GST = Number(item.GST || 0);
@@ -5471,16 +7814,17 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 
       const newSaleRes = await client.query(
         `INSERT INTO sales 
-        (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
-        VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11, 'Standard', $12, $13, $14, $15, 0, $16, $17, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+        (id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, 'Standard', $13, $14, $15, $16, 0, $17, $18, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
         [
+          newSaleId,
           parentOrderNo,
           finalCustomer,
           finalPhone,
           prodName,
           parentCategory,
           newRequestedQty,
-          pendingRemaining,
+          newRequestedQty,
           rate,
           GST,
           totalPrice,
@@ -5566,8 +7910,9 @@ async function handleOrderGroupUpdate(orderIdentifier, body, client) {
 app.put("/api/orders/group/:orderNo", async (req, res) => {
   const { orderNo } = req.params;
   try {
+    const actor = resolveActor(req);
     const result = await db.withTransaction(async (client) => {
-      return await handleOrderGroupUpdate(orderNo, req.body, client);
+      return await handleOrderGroupUpdate(orderNo, req.body, client, actor);
     });
     await logAudit(req, {
       module: "sales",
@@ -5926,15 +8271,16 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
   let { challanNumber } = req.params;
   let { customer, client_name, client_phone, date, items = [] } = req.body;
   const finalCustomer = customer || client_name;
+  const actor = resolveActor(req);
   try {
     const result = await db.withTransaction(async (client) => {
       // If challanNumber is an orderNo (ORD-), route to dedicated order update logic
       if (challanNumber.startsWith("ORD-")) {
-        return await handleOrderGroupUpdate(challanNumber, req.body, client);
+        return await handleOrderGroupUpdate(challanNumber, req.body, client, actor);
       }
 
       let existingRes = await client.query(
-        "SELECT * FROM challans WHERE challan_no = $1",
+        "SELECT * FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
         [challanNumber],
       );
       let existingItems = existingRes.rows;
@@ -5944,7 +8290,7 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
       // Previously only Pending P- challans were routed here, causing confirmed P- challans
       // to fall through to the main challan group logic which created duplicate challan records.
       if (challanNumber.startsWith("P-")) {
-        return await handleOrderGroupUpdate(challanNumber, req.body, client);
+        return await handleOrderGroupUpdate(challanNumber, req.body, client, actor);
       }
 
       if (existingItems.length > 0) {
@@ -5953,14 +8299,14 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         );
         if (salesIds.length > 0) {
           const sRes = await client.query(
-            "SELECT * FROM sales WHERE id = ANY($1::uuid[])",
+            "SELECT * FROM sales WHERE id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC FOR UPDATE",
             [salesIds],
           );
           salesResRows = sRes.rows;
         }
       } else {
         const salesRes = await client.query(
-          "SELECT * FROM sales WHERE order_no = $1",
+          "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
           [challanNumber],
         );
         if (salesRes.rows.length === 0) {
@@ -5970,13 +8316,13 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
             );
           if (isUuid) {
             const saleByIdRes = await client.query(
-              "SELECT * FROM sales WHERE id = $1",
+              "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
               [challanNumber],
             );
             if (saleByIdRes.rows.length > 0) {
               const ordNo = saleByIdRes.rows[0].order_no;
               const sRes = await client.query(
-                "SELECT * FROM sales WHERE order_no = $1",
+                "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
                 [ordNo],
               );
               salesResRows =
@@ -5993,7 +8339,7 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         }
 
         const activeChallans = await client.query(
-          "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC",
+          "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
           [salesResRows.map((s) => s.id)],
         );
         existingItems = activeChallans.rows;
@@ -6218,15 +8564,16 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         }
       }
 
-      // 1. Restore ONLY undelivered stock (ordered_qty - delivered_qty) for existing items upfront
+      // 1. Restore ONLY undelivered, non-cancelled stock for existing items upfront
       const restoredSalesIds = new Set();
       for (const ei of existingItems) {
         if (ei.sales_id && !restoredSalesIds.has(ei.sales_id)) {
           restoredSalesIds.add(ei.sales_id);
           const sale = salesResRows.find((s) => s.id === ei.sales_id);
           const deliveredQty = sale ? deliveredQtyMap.get(sale.id) || 0 : 0;
+          const oldCancelledQty = sale ? Number(sale.cancelled_qty || 0) : 0;
           const oldUndeliveredQty = sale
-            ? Math.max(0, Number(sale.ordered_qty || 0) - deliveredQty)
+            ? Math.max(0, Number(sale.ordered_qty || 0) - deliveredQty - oldCancelledQty)
             : 0;
           if (sale && oldUndeliveredQty > 0) {
             await restoreStock(
@@ -6235,6 +8582,15 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
               oldUndeliveredQty,
               sale.stock_category || "Available",
               client,
+              {
+                sourceType: "challan_group_edit_restore",
+                sourceId: sale.id,
+                batchId: sale.batch_id || null,
+                productId: sale.product_id || null,
+                effectiveDate: date || sale.order_date || new Date().toISOString().slice(0, 10),
+                notes: `Challan ${challanNumber} group edit restore`,
+                actor,
+              },
             );
           }
         } else if (
@@ -6248,6 +8604,15 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
             Number(ei.quantity),
             ei.stock_category || "Available",
             client,
+            {
+              sourceType: "challan_group_edit_restore",
+              sourceId: ei.id,
+              batchId: ei.batch_id || null,
+              productId: ei.product_id || null,
+              effectiveDate: date || new Date().toISOString().slice(0, 10),
+              notes: `Challan ${challanNumber} orphan row restore`,
+              actor,
+            },
           );
         }
       }
@@ -6378,6 +8743,23 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
                 throw err;
               }
             }
+            const activeSrCondCh = (await hasReturnCancellationColumns(client))
+              ? "AND COALESCE(status, 'Active') != 'Cancelled'"
+              : "";
+            const chRetRes = await client.query(
+              `SELECT COALESCE(SUM(quantity), 0) AS returned_qty
+               FROM sales_returns
+               WHERE sales_id = $1 AND return_type = 'sales_linked' ${activeSrCondCh}`,
+              [saleRecord.id],
+            );
+            const linkedReturnedQty = Number(chRetRes.rows?.[0]?.returned_qty || 0);
+            if (linkedReturnedQty > 0 && newRequestedQty < linkedReturnedQty) {
+              const err = new Error(
+                `Quantity cannot be reduced below the returned quantity (${linkedReturnedQty}).`,
+              );
+              err.statusCode = 409;
+              throw err;
+            }
           }
         }
 
@@ -6403,9 +8785,16 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           );
         }
 
+        const cancelledQtyForSale = saleRecord
+          ? Number(saleRecord.cancelled_qty || 0)
+          : 0;
+        const effectiveCancelledQtyForSale = Math.min(
+          cancelledQtyForSale,
+          Math.max(0, newRequestedQty - deliveredQty),
+        );
         const remainingToDistribute = Math.max(
           0,
-          newRequestedQty - deliveredQty,
+          newRequestedQty - deliveredQty - effectiveCancelledQtyForSale,
         );
         const fulfillableQty = Math.min(
           remainingToDistribute,
@@ -6418,6 +8807,8 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
           tempAvail - remainingToDistribute,
         );
 
+        const targetMovementSaleId = salesId || uid();
+
         // Deduct ONLY the undelivered/remaining stock (never re-deduct already-delivered quantities)
         let actualBatchNo = null;
         if (remainingToDistribute > 0) {
@@ -6427,8 +8818,20 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
             remainingToDistribute,
             stockCategory,
             client,
+            {
+              sourceType: saleRecord ? "challan_group_edit_deduct" : "sale_create",
+              sourceId: targetMovementSaleId,
+              idempotencyPrefix: saleRecord ? null : `sale_create:${targetMovementSaleId}`,
+              effectiveDate: date || new Date().toISOString().slice(0, 10),
+              notes: `Challan ${challanNumber} group edit deduction`,
+              actor,
+            },
           );
-          await resolveNegativeStock(targetProdName, client);
+          await resolveNegativeStock(targetProdName, client, {
+            sourceId: targetMovementSaleId,
+            effectiveDate: date || new Date().toISOString().slice(0, 10),
+            actor,
+          });
         }
 
         const effectiveChBatchNo =
@@ -6446,9 +8849,10 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         if (!salesId || !saleRecord) {
           const newSaleRes = await client.query(
             `INSERT INTO sales 
-            (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
-            VALUES ($1, $2, $3, $4, $5, $6, 0, $6, 0, 0, 0, $7, 'Standard', $8, $9, 'Pending', $10, 0, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+            (id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $7, 0, 0, 0, $8, 'Standard', $9, $10, 'Pending', $11, 0, $12, $13, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
             [
+              targetMovementSaleId,
               parentOrderNo,
               finalCustomer,
               client_phone || (parentSale ? parentSale.client_phone : ""),
@@ -6468,14 +8872,18 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
         } else {
           const newPendingQtyForSale = Math.max(
             0,
-            newRequestedQty - deliveredQty,
+            newRequestedQty - deliveredQty - effectiveCancelledQtyForSale,
           );
           const newSaleStatus =
             newPendingQtyForSale > 0
               ? deliveredQty > 0
                 ? "Partial"
                 : "Pending"
-              : "Delivered";
+              : deliveredQty > 0
+                ? "Delivered"
+                : effectiveCancelledQtyForSale > 0
+                  ? "Cancelled"
+                  : "Delivered";
           const shouldPreserveDeliveredBatch =
             deliveredQty > 0 && remainingToDistribute === 0;
           const saleBatchNo = shouldPreserveDeliveredBatch
@@ -6487,13 +8895,14 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
                 batchId: saleRecord.batch_id || chBatchIdentity.batchId,
               }
             : chBatchIdentity;
-          let updateSalesQuery = `UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, total_price = $6, batch_no = $7, stock_category = $8, remarks = $9, status = $10, product_id = COALESCE($11, product_id), batch_id = COALESCE($12, batch_id)`;
+          let updateSalesQuery = `UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, cancelled_qty = $6, total_price = $7, batch_no = $8, stock_category = $9, remarks = $10, status = $11, product_id = COALESCE($12, product_id), batch_id = COALESCE($13, batch_id)`;
           let updateParams = [
             finalCustomer,
             client_phone || "",
             targetProdName,
             newRequestedQty,
             newPendingQtyForSale,
+            effectiveCancelledQtyForSale,
             newRequestedQty * rate,
             saleBatchNo,
             stockCategory,
@@ -6635,16 +9044,16 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
             );
           }
         } else {
-          // If pDraftQty is 0, delete all P- challans for this sale (except if chGroupNum itself is named P-)
+          // If pDraftQty is 0, delete ONLY active uncancelled P- challans for this sale (preserve historical cancelled rows)
           await client.query(
-            `DELETE FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%' AND challan_no != $2 AND status != 'Delivered'`,
+            `DELETE FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%' AND challan_no != $2 AND status != 'Delivered' AND is_cancelled = FALSE`,
             [salesId, chGroupNum || ""],
           );
         }
 
-        // Clean up any other active challans for this salesId not in [chGroupNum, pGroupNum]
+        // Clean up any other active non-cancelled challans for this salesId not in [chGroupNum, pGroupNum]
         await client.query(
-          `DELETE FROM challans WHERE sales_id = $1 AND challan_no NOT IN ($2, $3) AND status != 'Delivered'`,
+          `DELETE FROM challans WHERE sales_id = $1 AND challan_no NOT IN ($2, $3) AND status != 'Delivered' AND is_cancelled = FALSE`,
           [salesId, chGroupNum || "", pDraftQty > 0 ? pGroupNum || "" : ""],
         );
       }
@@ -6666,18 +9075,277 @@ app.put("/api/challans/group/:challanNumber", async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("PUT /api/challans/group error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
+async function recomputeSaleStateAfterCancel(client, sId) {
+  const saleRes = await client.query(
+    "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
+    [sId],
+  );
+  if (saleRes.rows.length === 0) return null;
+  const sale = saleRes.rows[0];
+  const origOrdered = Number(sale.ordered_qty || 0);
+
+  const chRes = await client.query(
+    "SELECT quantity, status, is_cancelled FROM challans WHERE sales_id = $1 FOR UPDATE",
+    [sId],
+  );
+  let actualDelivered = 0;
+  let otherActiveQty = 0;
+  let hasActiveConfirmed = false;
+  for (const c of chRes.rows) {
+    if (c.is_cancelled || c.status === "Cancelled") continue;
+    const q = Number(c.quantity || 0);
+    if (c.status === "Delivered") {
+      actualDelivered += q;
+    } else {
+      otherActiveQty += q;
+      if (c.status === "Confirmed") hasActiveConfirmed = true;
+    }
+  }
+
+  const cancelledQty = Math.max(
+    0,
+    origOrdered - actualDelivered - otherActiveQty,
+  );
+  const pendingQty = Math.max(
+    0,
+    origOrdered - actualDelivered - cancelledQty,
+  );
+
+  let newStatus = "Cancelled";
+  if (actualDelivered > 0 && pendingQty === 0 && cancelledQty === 0) {
+    newStatus = "Delivered";
+  } else if (actualDelivered > 0 && (pendingQty > 0 || cancelledQty > 0)) {
+    newStatus = "Partial";
+  } else if (pendingQty > 0) {
+    newStatus =
+      hasActiveConfirmed || sale.status === "Confirmed"
+        ? "Confirmed"
+        : "Pending";
+  }
+
+  await client.query(
+    `UPDATE sales
+     SET delivered_qty = $1,
+         cancelled_qty = $2,
+         pending_qty = $3,
+         status = $4,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $5`,
+    [actualDelivered, cancelledQty, pendingQty, newStatus, sId],
+  );
+
+  return {
+    id: sId,
+    orderedQty: origOrdered,
+    deliveredQty: actualDelivered,
+    cancelledQty,
+    pendingQty,
+    status: newStatus,
+  };
+}
+
+function createCancelReturnTracker() {
+  return {
+    consumedBySaleId: new Map(),
+    consumedByChallanId: new Set(),
+  };
+}
+
+/**
+ * Calculates exact stock restoration for cancelling or deleting a challan row:
+ * - Blocks ambiguous pre-migration ('legacy_unallocated' / NULL) returns instead of guessing.
+ * - Deducts sales-linked returns (across ALL statuses: Pending, Confirmed, Delivered).
+ * - Never deducts independent stock returns or returns linked to a different challan/sale.
+ */
+async function computeChallanCancelRestoration(client, item, tracker = null) {
+  const origQty = Math.max(0, Number(item.quantity || 0));
+  if (origQty <= 0) {
+    return { origQty: 0, linkedReturnedQty: 0, restoreQty: 0 };
+  }
+
+  const normBatch =
+    item.batch_no && String(item.batch_no).trim()
+      ? String(item.batch_no).trim()
+      : "0";
+
+  const hasCancelCols = await hasReturnCancellationColumns(client);
+  const activeSrCond = hasCancelCols
+    ? `AND COALESCE(status, 'Active') != 'Cancelled'`
+    : ``;
+  const activeSr2Cond = hasCancelCols
+    ? `AND COALESCE(sr2.status, 'Active') != 'Cancelled'`
+    : ``;
+  const activeSrSubCond = hasCancelCols
+    ? `AND COALESCE(sr.status, 'Active') != 'Cancelled'`
+    : ``;
+
+  // 1. Refuse ambiguous pre-migration unallocated returns matching customer/product/batch (do not guess)
+  const legacyRes = await client.query(
+    `SELECT id, quantity
+     FROM sales_returns
+     WHERE (return_type = 'legacy_unallocated' OR return_type IS NULL)
+       AND sales_id IS NULL
+       AND challan_id IS NULL
+       ${activeSrCond}
+       AND LOWER(TRIM(client_name)) = LOWER(TRIM($1))
+       AND LOWER(TRIM(product_name)) = LOWER(TRIM($2))
+       AND LOWER(TRIM(COALESCE(NULLIF(batch_no, ''), '0'))) = LOWER(TRIM($3))
+     ORDER BY id ASC FOR UPDATE`,
+    [item.customer || "", item.product || "", normBatch],
+  );
+  const legacyTotal = legacyRes.rows.reduce(
+    (sum, r) => sum + Number(r.quantity || 0),
+    0,
+  );
+  if (legacyTotal > 0) {
+    const legacyAppliedRes = await client.query(
+      `SELECT COALESCE(SUM(c.quantity - COALESCE(c.restored_qty, c.quantity)), 0) AS applied
+       FROM challans c
+       WHERE c.is_cancelled = TRUE
+         AND LOWER(TRIM(c.customer)) = LOWER(TRIM($1))
+         AND LOWER(TRIM(c.product)) = LOWER(TRIM($2))
+         AND LOWER(TRIM(COALESCE(NULLIF(c.batch_no, ''), '0'))) = LOWER(TRIM($3))
+         AND NOT EXISTS (
+           SELECT 1 FROM sales_returns sr
+           WHERE sr.challan_id = c.id AND sr.return_type = 'sales_linked' ${activeSrSubCond}
+         )`,
+      [item.customer || "", item.product || "", normBatch],
+    );
+    const legacyApplied = Number(legacyAppliedRes.rows[0]?.applied || 0);
+    const unresolvedLegacy = Math.max(0, legacyTotal - legacyApplied);
+    if (unresolvedLegacy > 0) {
+      const err = new Error(
+        `Unallocated historical sales return (${unresolvedLegacy} qty) exists for "${item.customer || "client"}" / "${item.product}" (Batch: ${normBatch}). Please link it to a specific challan or mark it as Independent before cancelling.`,
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  // 2. Direct challan-linked returns AND explicit independent return allocations (all statuses)
+  const directRetRes = await client.query(
+    `SELECT id, quantity
+     FROM sales_returns
+     WHERE challan_id = $1 AND return_type = 'sales_linked' ${activeSrCond}
+     ORDER BY id ASC FOR UPDATE`,
+    [item.id],
+  );
+  let directAllocated = 0;
+  const hasAllocTable = await hasReturnAllocationsTable(client);
+  if (hasAllocTable && !tracker?.consumedByChallanId?.has(String(item.id))) {
+    const directAllocRes = await client.query(
+      `SELECT id, allocated_qty
+       FROM sales_return_allocations
+       WHERE challan_id = $1
+       ORDER BY id ASC FOR UPDATE`,
+      [item.id],
+    );
+    directAllocated = directAllocRes.rows.reduce(
+      (sum, r) => sum + Number(r.allocated_qty || 0),
+      0,
+    );
+  }
+  const directReturned = tracker?.consumedByChallanId?.has(String(item.id))
+    ? 0
+    : directRetRes.rows.reduce((sum, r) => sum + Number(r.quantity || 0), 0) +
+      directAllocated;
+
+  // 3. Sale-level linked returns (sales_id set, challan_id NULL) not yet absorbed by other cancelled challans of this sale
+  let saleLevelToApply = 0;
+  if (item.sales_id) {
+    const saleLinkedRes = await client.query(
+      `SELECT id, quantity
+       FROM sales_returns
+       WHERE sales_id = $1 AND challan_id IS NULL AND return_type = 'sales_linked' ${activeSrCond}
+       ORDER BY id ASC FOR UPDATE`,
+      [item.sales_id],
+    );
+    const saleLinkedTotal = saleLinkedRes.rows.reduce(
+      (sum, r) => sum + Number(r.quantity || 0),
+      0,
+    );
+    if (saleLinkedTotal > 0) {
+      const allocSubquery = hasAllocTable
+        ? ` + COALESCE((SELECT SUM(sra2.allocated_qty) FROM sales_return_allocations sra2 WHERE sra2.challan_id = c.id), 0)`
+        : "";
+      const alreadyAbsorbedRes = await client.query(
+        `SELECT COALESCE(SUM(
+           GREATEST(0,
+             (c.quantity - COALESCE(c.restored_qty, c.quantity)) -
+             (COALESCE((
+               SELECT SUM(sr2.quantity)
+               FROM sales_returns sr2
+               WHERE sr2.challan_id = c.id AND sr2.return_type = 'sales_linked' ${activeSr2Cond}
+             ), 0)${allocSubquery})
+           )
+         ), 0) AS applied
+         FROM challans c
+         WHERE c.sales_id = $1 AND c.is_cancelled = TRUE`,
+        [item.sales_id],
+      );
+      const alreadyInDb = Number(alreadyAbsorbedRes.rows[0]?.applied || 0);
+      const alreadyInTracker =
+        tracker?.consumedBySaleId?.get(String(item.sales_id)) || 0;
+      const saleLevelRemaining = Math.max(
+        0,
+        saleLinkedTotal - alreadyInDb - alreadyInTracker,
+      );
+      saleLevelToApply = Math.min(
+        Math.max(0, origQty - directReturned),
+        saleLevelRemaining,
+      );
+      if (tracker && saleLevelToApply > 0) {
+        tracker.consumedBySaleId.set(
+          String(item.sales_id),
+          alreadyInTracker + saleLevelToApply,
+        );
+      }
+    }
+  }
+
+  if (tracker) {
+    tracker.consumedByChallanId.add(String(item.id));
+  }
+
+  const linkedReturnedQty = Math.min(origQty, directReturned + saleLevelToApply);
+  const restoreQty = Math.max(0, origQty - linkedReturnedQty);
+  return { origQty, linkedReturnedQty, restoreQty };
+}
+
 async function handleCancelChallanGroup(req, challanNumber, res) {
+  const actor = resolveActor(req);
   try {
     let cancelledItems = [];
+    let alreadyCancelled = false;
     await db.withTransaction(async (client) => {
+      // Discover sales_ids first and lock sales -> challans in canonical order
+      const preChRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC",
+        [challanNumber],
+      );
+      if (preChRes.rows.length === 0) {
+        const err = new Error("Challan not found");
+        err.statusCode = 404;
+        throw err;
+      }
+      const discoveredSalesIds = Array.from(
+        new Set(preChRes.rows.map((it) => it.sales_id).filter(Boolean)),
+      ).sort();
+      if (discoveredSalesIds.length > 0) {
+        await client.query(
+          "SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+          [discoveredSalesIds],
+        );
+      }
+
       const existingRes = await client.query(
-        "SELECT * FROM challans WHERE challan_no = $1",
+        "SELECT * FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
         [challanNumber],
       );
       const existingItems = existingRes.rows;
@@ -6688,11 +9356,40 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
         throw err;
       }
 
-      // 1. Restore stock ONLY for all non-cancelled items in this specific challan
+      if (
+        existingItems.every(
+          (item) => item.is_cancelled || item.status === "Cancelled",
+        )
+      ) {
+        alreadyCancelled = true;
+        return;
+      }
+
+      const affectedSalesIds = Array.from(
+        new Set(existingItems.map((it) => it.sales_id).filter(Boolean)),
+      ).sort();
+      const missingSalesIds = affectedSalesIds.filter(
+        (sid) => !discoveredSalesIds.includes(sid),
+      );
+      if (missingSalesIds.length > 0) {
+        await client.query(
+          "SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+          [missingSalesIds],
+        );
+      }
+
+      const cancellationEffectiveDate = getIstDateString();
+      const cancelTrack = createCancelReturnTracker();
+
+      // 1. Restore stock ONLY for non-cancelled items in this challan, subtracting linked returns (all statuses)
       for (const item of existingItems) {
         if (!item.is_cancelled && item.status !== "Cancelled") {
           const stockCategory = item.stock_category || "Available";
-          const restoreQty = Number(item.quantity || 0);
+          const { restoreQty } = await computeChallanCancelRestoration(
+            client,
+            item,
+            cancelTrack,
+          );
 
           if (restoreQty > 0) {
             await restoreStock(
@@ -6701,35 +9398,28 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
               restoreQty,
               stockCategory,
               client,
+              {
+                sourceType: "challan_cancel_restore",
+                sourceId: item.id,
+                idempotencyPrefix: `challan_cancel:${item.id}`,
+                batchId: item.batch_id || null,
+                productId: item.product_id || null,
+                effectiveDate: cancellationEffectiveDate,
+                notes: `Cancelled challan ${challanNumber}`,
+                actor,
+              },
             );
           }
 
           await client.query(
-            "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2",
+            "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
             [restoreQty, item.id],
           );
         }
       }
 
-      // Mark target challan as cancelled
-      await client.query(
-        `UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', cancelled_at = CURRENT_TIMESTAMP WHERE challan_no = $1`,
-        [challanNumber],
-      );
-
-      // 2. Identify linked pending records safely for each sales item
-      const directSalesIds = Array.from(
-        new Set(existingItems.map((it) => it.sales_id).filter(Boolean)),
-      );
-
-      for (const sId of directSalesIds) {
-        const saleRes = await client.query(
-          "SELECT * FROM sales WHERE id = $1",
-          [sId],
-        );
-        if (saleRes.rows.length === 0) continue;
-
-        // Check if other active confirmed/delivered delivery challans remain for this sales_id
+      // 2. Identify linked pending P- records safely for each sales item
+      for (const sId of affectedSalesIds) {
         const existingIds = existingItems.map((it) => it.id);
         const otherDeliveryRes = await client.query(
           `SELECT id, challan_no, quantity FROM challans 
@@ -6737,20 +9427,20 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
              AND id != ALL($2::uuid[]) 
              AND is_cancelled = FALSE 
              AND status != 'Delivered' 
-             AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%' OR status = 'Confirmed')`,
+             AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%' OR status = 'Confirmed')
+           ORDER BY id ASC FOR UPDATE`,
           [sId, existingIds],
         );
         const hasOtherDeliveryChallans = otherDeliveryRes.rows.length > 0;
 
-        // Determine which linked P- challans should be cancelled:
-        // - If no other delivery challans remain, all active P- draft challans for this sale are unfulfilled remnants of this order.
-        // - If other delivery challans remain, only cancel a P- draft that is specifically paired with this challan number.
+        // Determine which linked Pending P- draft challans should be cancelled:
+        // Only auto-cancel Pending P- draft challans (never independently Confirmed P- challans).
         const pairedPNo =
           challanNumber.startsWith("CH-") || challanNumber.startsWith("CH")
             ? challanNumber.replace(/^CH-?/, "P-")
             : null;
 
-        let linkedPendingQuery = `SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE AND challan_no LIKE 'P-%'`;
+        let linkedPendingQuery = `SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE AND challan_no LIKE 'P-%' AND status = 'Pending'`;
         const linkedPendingParams = [sId];
 
         if (hasOtherDeliveryChallans) {
@@ -6761,6 +9451,7 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
             linkedPendingQuery += ` AND FALSE`;
           }
         }
+        linkedPendingQuery += ` ORDER BY id ASC FOR UPDATE`;
 
         const linkedPendingRes = await client.query(
           linkedPendingQuery,
@@ -6770,7 +9461,8 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
         for (const pItem of linkedPendingRes.rows) {
           if (!pItem.is_cancelled && pItem.status !== "Cancelled") {
             const pStockCat = pItem.stock_category || "Available";
-            const pRestoreQty = Number(pItem.quantity || 0);
+            const { restoreQty: pRestoreQty } =
+              await computeChallanCancelRestoration(client, pItem, cancelTrack);
 
             if (pRestoreQty > 0) {
               await restoreStock(
@@ -6779,67 +9471,47 @@ async function handleCancelChallanGroup(req, challanNumber, res) {
                 pRestoreQty,
                 pStockCat,
                 client,
+                {
+                  sourceType: "challan_cancel_restore",
+                  sourceId: pItem.id,
+                  idempotencyPrefix: `challan_cancel:${pItem.id}`,
+                  batchId: pItem.batch_id || null,
+                  productId: pItem.product_id || null,
+                  effectiveDate: cancellationEffectiveDate,
+                  notes: `Cancelled linked draft ${pItem.challan_no} with ${challanNumber}`,
+                  actor,
+                },
               );
             }
 
             await client.query(
-              "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2",
+              "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
               [pRestoreQty, pItem.id],
             );
           }
         }
 
-        // 3. Synchronize sales records:
-        // Sum of delivered quantities from non-cancelled delivered challans for this sale
-        const delRes = await client.query(
-          "SELECT COALESCE(SUM(quantity), 0) as del_sum FROM challans WHERE sales_id = $1 AND status = 'Delivered' AND is_cancelled = FALSE",
-          [sId],
-        );
-        const actualDelivered = Number(delRes.rows[0].del_sum || 0);
-
-        // Sum of remaining active (non-cancelled, non-delivered) challans for this sale
-        const otherActiveRes = await client.query(
-          "SELECT COALESCE(SUM(quantity), 0) as active_sum FROM challans WHERE sales_id = $1 AND status != 'Delivered' AND is_cancelled = FALSE",
-          [sId],
-        );
-        const otherActiveQty = Number(otherActiveRes.rows[0].active_sum || 0);
-
-        const newOrderedQty = actualDelivered + otherActiveQty;
-
-        if (newOrderedQty === 0) {
-          await client.query(
-            "UPDATE sales SET ordered_qty = 0, delivered_qty = 0, pending_qty = 0, total_price = 0, status = 'Cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-            [sId],
-          );
-        } else if (otherActiveQty === 0) {
-          await client.query(
-            "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE id = $4",
-            [actualDelivered, actualDelivered, actualDelivered, sId],
-          );
-        } else {
-          const newStatus = actualDelivered > 0 ? "Partial" : "Confirmed";
-          await client.query(
-            "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
-            [newOrderedQty, actualDelivered, newOrderedQty, newStatus, sId],
-          );
-        }
+        // 3. Recompute sale state WITHOUT resetting or shrinking sales.ordered_qty / total_price
+        await recomputeSaleStateAfterCancel(client, sId);
       }
     });
 
-    await logAudit(req, {
-      module: "challans",
-      action: "CANCEL",
-      entityType: "challan_group",
-      entityId: challanNumber,
-      entityName: `${challanNumber} - ${cancelledItems[0]?.customer || ""}`.trim(),
-      summary: `Cancelled challan group ${challanNumber} (${cancelledItems.length} item(s))`,
-      oldData: cancelledItems,
-    });
+    if (!alreadyCancelled) {
+      await logAudit(req, {
+        module: "challans",
+        action: "CANCEL",
+        entityType: "challan_group",
+        entityId: challanNumber,
+        entityName: `${challanNumber} - ${cancelledItems[0]?.customer || ""}`.trim(),
+        summary: `Cancelled challan group ${challanNumber} (${cancelledItems.length} item(s))`,
+        oldData: cancelledItems,
+      });
+    }
 
-    res.json({ success: true });
+    res.json({ success: true, ...(alreadyCancelled ? { alreadyCancelled: true } : {}) });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("PUT /api/challans/group/cancel error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -6853,21 +9525,637 @@ app.put("/api/challans/cancel/:challanNumber", async (req, res) => {
   await handleCancelChallanGroup(req, req.params.challanNumber, res);
 });
 
+async function handleCancelSalesOrder(req, idOrOrderNo, res) {
+  const actor = resolveActor(req);
+  const rawKey = String(idOrOrderNo || "").trim();
+  if (!rawKey) {
+    return res.status(400).json({ error: "Sales order ID or order number is required." });
+  }
+  const isUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      rawKey,
+    );
+
+  try {
+    let alreadyCancelled = false;
+    let resolvedOrderNo = rawKey;
+    let beforeSales = [];
+    let cancelledChallanDetails = [];
+    let totalRestoredQty = 0;
+    let updatedSales = [];
+
+    await db.withTransaction(async (client) => {
+      let targetSalesRes = await client.query(
+        isUuid
+          ? "SELECT * FROM sales WHERE id = $1 ORDER BY created_at ASC, id ASC FOR UPDATE"
+          : "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
+        [rawKey],
+      );
+
+      if (targetSalesRes.rows.length === 0) {
+        const err = new Error("Sales order not found.");
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const orderNo = targetSalesRes.rows[0].order_no || null;
+      if (isUuid && orderNo) {
+        targetSalesRes = await client.query(
+          "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
+          [orderNo],
+        );
+      }
+
+      const salesRows = targetSalesRes.rows;
+      beforeSales = salesRows;
+      resolvedOrderNo = orderNo || salesRows[0].id;
+      const salesIds = salesRows.map((s) => s.id);
+
+      const challansRes = await client.query(
+        "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC FOR UPDATE",
+        [salesIds],
+      );
+      const challanRows = challansRes.rows;
+
+      const hasActiveSales = salesRows.some((s) => s.status !== "Cancelled");
+      const activeChallans = challanRows.filter(
+        (c) => !c.is_cancelled && c.status !== "Cancelled",
+      );
+
+      if (!hasActiveSales && activeChallans.length === 0) {
+        alreadyCancelled = true;
+        updatedSales = salesRows;
+        return;
+      }
+
+      // 0. If operator explicitly confirmed allocating independent return(s) in this cancellation,
+      // validate & persist those allocations inside the SAME transaction before computing restoration.
+      const requestedAllocations = Array.isArray(req.body?.allocations)
+        ? req.body.allocations
+        : [];
+      const activeChallanMap = new Map(
+        activeChallans.map((c) => [String(c.id), c]),
+      );
+      for (const allocReq of requestedAllocations) {
+        const targetChId = allocReq.challanId || allocReq.challan_id;
+        const targetCh = activeChallanMap.get(String(targetChId || ""));
+        if (!targetCh) {
+          const err = new Error(
+            `Target challan (${targetChId || "missing"}) does not belong to active challans of order ${resolvedOrderNo}.`,
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        await allocateIndependentReturnToChallan(
+          client,
+          {
+            salesReturnId: allocReq.salesReturnId || allocReq.sales_return_id,
+            salesId: targetCh.sales_id,
+            orderNo: resolvedOrderNo,
+            challanId: targetCh.id,
+            allocatedQty:
+              allocReq.allocatedQty !== undefined
+                ? allocReq.allocatedQty
+                : allocReq.allocated_qty,
+            idempotencyKey:
+              allocReq.idempotencyKey || allocReq.idempotency_key || null,
+            notes: allocReq.notes || `Allocated during cancellation of ${resolvedOrderNo}`,
+          },
+          actor,
+        );
+      }
+
+      // Compute active challan coverage per sale BEFORE cancelling them
+      const activeChallanQtyBySale = new Map();
+      for (const ch of activeChallans) {
+        const sid = ch.sales_id ? String(ch.sales_id) : null;
+        if (!sid) continue;
+        activeChallanQtyBySale.set(
+          sid,
+          (activeChallanQtyBySale.get(sid) || 0) + Number(ch.quantity || 0),
+        );
+      }
+
+      const cancellationEffectiveDate = getIstDateString();
+      const cancelTrack = createCancelReturnTracker();
+
+      // 1. Cancel ALL active CH and P challans across every status (Pending, Confirmed, Delivered)
+      for (const item of activeChallans) {
+        const stockCategory = item.stock_category || "Available";
+        const { restoreQty, linkedReturnedQty } =
+          await computeChallanCancelRestoration(client, item, cancelTrack);
+
+        if (restoreQty > 0) {
+          await restoreStock(
+            item.product,
+            item.batch_no || "0",
+            restoreQty,
+            stockCategory,
+            client,
+            {
+              sourceType: "challan_cancel_restore",
+              sourceId: item.id,
+              idempotencyPrefix: `challan_cancel:${item.id}`,
+              batchId: item.batch_id || null,
+              productId: item.product_id || null,
+              effectiveDate: cancellationEffectiveDate,
+              notes: `Cancelled order ${resolvedOrderNo} (${item.challan_no || item.id})`,
+              actor,
+            },
+          );
+          totalRestoredQty += restoreQty;
+        }
+
+        await client.query(
+          "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+          [restoreQty, item.id],
+        );
+
+        cancelledChallanDetails.push({
+          id: item.id,
+          challanNo: item.challan_no,
+          previousStatus: item.status,
+          quantity: Number(item.quantity || 0),
+          linkedReturnedQty,
+          restoredQty: restoreQty,
+        });
+      }
+
+      // 2. Restore any unchallaned active pending quantity on the sale row(s)
+      for (const sale of salesRows) {
+        if (sale.status === "Cancelled") continue;
+        const activeCovered = activeChallanQtyBySale.get(String(sale.id)) || 0;
+        const unchallanedActiveQty = Math.max(
+          0,
+          Number(sale.ordered_qty || 0) -
+            Number(sale.cancelled_qty || 0) -
+            activeCovered,
+        );
+        if (unchallanedActiveQty > 0) {
+          const { restoreQty } = await computeChallanCancelRestoration(
+            client,
+            {
+              id: sale.id,
+              sales_id: sale.id,
+              customer: sale.customer,
+              product: sale.product,
+              batch_no: sale.batch_no,
+              quantity: unchallanedActiveQty,
+            },
+            cancelTrack,
+          );
+          if (restoreQty > 0) {
+            await restoreStock(
+              sale.product,
+              sale.batch_no || "0",
+              restoreQty,
+              sale.stock_category || "Available",
+              client,
+              {
+                sourceType: "pending_cancel_restore",
+                sourceId: sale.id,
+                idempotencyPrefix: `order_cancel:sale:${sale.id}`,
+                batchId: sale.batch_id || null,
+                productId: sale.product_id || null,
+                effectiveDate: cancellationEffectiveDate,
+                notes: `Cancelled unchallaned order ${resolvedOrderNo}`,
+                actor,
+              },
+            );
+            totalRestoredQty += restoreQty;
+          }
+        }
+      }
+
+      // 3. Recompute every sale row in the order so ordered_qty is preserved and status = 'Cancelled'
+      for (const sId of salesIds) {
+        await recomputeSaleStateAfterCancel(client, sId);
+      }
+
+      const finalSalesRes = await client.query(
+        "SELECT * FROM sales WHERE id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC",
+        [salesIds],
+      );
+      updatedSales = finalSalesRes.rows;
+    });
+
+    if (!alreadyCancelled) {
+      await logAudit(req, {
+        module: "sales",
+        action: "CANCEL",
+        entityType: "sales_order",
+        entityId: resolvedOrderNo,
+        entityName: `${resolvedOrderNo} - ${beforeSales[0]?.customer || ""}`.trim(),
+        summary: `Cancelled sales order ${resolvedOrderNo} (${cancelledChallanDetails.length} challan(s), restored ${totalRestoredQty} qty)`,
+        oldData: { sales: beforeSales, challans: cancelledChallanDetails },
+        newData: { sales: updatedSales, totalRestoredQty },
+      });
+    }
+
+    res.json({
+      success: true,
+      ...(alreadyCancelled ? { alreadyCancelled: true } : {}),
+      orderNo: resolvedOrderNo,
+      totalRestoredQty,
+      cancelledChallans: cancelledChallanDetails,
+      sales: updatedSales,
+    });
+  } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("PUT /api/sales/:id/cancel error:", err);
+    }
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+}
+
+app.put("/api/sales/:id/cancel", async (req, res) => {
+  await handleCancelSalesOrder(req, req.params.id, res);
+});
+
+app.put("/api/orders/group/:orderNo/cancel", async (req, res) => {
+  await handleCancelSalesOrder(req, req.params.orderNo, res);
+});
+
+async function handleCancelSalesOrderPreview(req, idOrOrderNo, res) {
+  const rawKey = String(idOrOrderNo || "").trim();
+  if (!rawKey) {
+    return res.status(400).json({ error: "Sales order ID or order number is required." });
+  }
+  const isUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      rawKey,
+    );
+
+  try {
+    const preview = await db.withTransaction(async (client) => {
+      let targetSalesRes = await client.query(
+        isUuid
+          ? "SELECT * FROM sales WHERE id = $1 ORDER BY created_at ASC, id ASC"
+          : "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC",
+        [rawKey],
+      );
+      if (targetSalesRes.rows.length === 0) {
+        const err = new Error("Sales order not found.");
+        err.statusCode = 404;
+        throw err;
+      }
+      const orderNo = targetSalesRes.rows[0].order_no || null;
+      if (isUuid && orderNo) {
+        targetSalesRes = await client.query(
+          "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC",
+          [orderNo],
+        );
+      }
+
+      const salesRows = targetSalesRes.rows;
+      const salesIds = salesRows.map((s) => s.id);
+      const resolvedOrderNo = orderNo || salesRows[0].id;
+      const hasAllocTable = await hasReturnAllocationsTable(client);
+
+      const chRes = await client.query(
+        "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC",
+        [salesIds],
+      );
+      const allChallans = chRes.rows;
+      const activeChallans = allChallans.filter(
+        (c) => !c.is_cancelled && c.status !== "Cancelled",
+      );
+      const activeChallanIds = activeChallans.map((c) => c.id);
+
+      const activeSrCondPrev = (await hasReturnCancellationColumns(client))
+        ? "AND COALESCE(sr.status, 'Active') != 'Cancelled'"
+        : "";
+      const linkedRetRes = await client.query(
+        `SELECT sr.*, c.challan_no AS linked_challan_no
+         FROM sales_returns sr
+         LEFT JOIN challans c ON c.id = sr.challan_id
+         WHERE sr.return_type = 'sales_linked'
+           ${activeSrCondPrev}
+           AND (sr.sales_id = ANY($1::uuid[]) OR ($2::uuid[] <> '{}'::uuid[] AND sr.challan_id = ANY($2::uuid[])))
+         ORDER BY sr.receive_date ASC, sr.created_at ASC`,
+        [salesIds, activeChallanIds],
+      );
+
+      let allocRows = [];
+      if (hasAllocTable && (salesIds.length > 0 || activeChallanIds.length > 0)) {
+        const allocRes = await client.query(
+          `SELECT sra.*, sr.receive_date, sr.product_name, sr.batch_no, sr.client_name, sr.quantity AS return_total_qty
+           FROM sales_return_allocations sra
+           JOIN sales_returns sr ON sr.id = sra.sales_return_id
+           WHERE sra.sales_id = ANY($1::uuid[])
+              OR ($2::uuid[] <> '{}'::uuid[] AND sra.challan_id = ANY($2::uuid[]))
+           ORDER BY sra.created_at ASC, sra.id ASC`,
+          [salesIds, activeChallanIds],
+        );
+        allocRows = allocRes.rows;
+      }
+
+      const normProd = (v) => String(v || "").trim().toLowerCase();
+      const normBatch = (v) =>
+        v !== undefined && v !== null && String(v).trim() !== ""
+          ? String(v).trim().toLowerCase()
+          : "0";
+
+      const challanDetails = activeChallans.map((c) => {
+        const directLinked = linkedRetRes.rows
+          .filter((r) => String(r.challan_id || "") === String(c.id))
+          .reduce((s, r) => s + Number(r.quantity || 0), 0);
+        const directAlloc = allocRows
+          .filter((a) => String(a.challan_id) === String(c.id))
+          .reduce((s, a) => s + Number(a.allocated_qty || 0), 0);
+        const qty = Number(c.quantity || 0);
+        return {
+          id: c.id,
+          salesId: c.sales_id,
+          challanNo: c.challan_no,
+          product: c.product,
+          productId: c.product_id || null,
+          batchNo: c.batch_no || "0",
+          batchId: c.batch_id || null,
+          quantity: qty,
+          status: c.status,
+          stockCategory: c.stock_category || "Available",
+          alreadyLinkedQty: directLinked,
+          alreadyAllocatedQty: directAlloc,
+          remainingEligibleQty: Math.max(0, qty - directLinked - directAlloc),
+        };
+      });
+
+      const activeChallanQtyBySale = new Map();
+      for (const ch of activeChallans) {
+        const sid = String(ch.sales_id || "");
+        if (!sid) continue;
+        activeChallanQtyBySale.set(
+          sid,
+          (activeChallanQtyBySale.get(sid) || 0) + Number(ch.quantity || 0),
+        );
+      }
+      const unchallanedPendingQty = salesRows.reduce((sum, s) => {
+        if (s.status === "Cancelled") return sum;
+        const covered = activeChallanQtyBySale.get(String(s.id)) || 0;
+        return (
+          sum +
+          Math.max(
+            0,
+            Number(s.ordered_qty || 0) - Number(s.cancelled_qty || 0) - covered,
+          )
+        );
+      }, 0);
+
+      // Compute exact candidate independent returns matching any active challan by exact product & batch
+      const candidateIndependentReturns = [];
+      if (challanDetails.some((c) => c.remainingEligibleQty > 0)) {
+        const indepRes = await client.query(
+          hasAllocTable
+            ? `SELECT sr.*,
+                 COALESCE(a.allocated_qty, 0)::int AS allocated_qty,
+                 GREATEST(0, COALESCE(sr.quantity, 0) - COALESCE(a.allocated_qty, 0))::int AS remaining_independent_qty
+               FROM sales_returns sr
+               LEFT JOIN (
+                 SELECT sales_return_id, COALESCE(SUM(allocated_qty), 0)::int AS allocated_qty
+                 FROM sales_return_allocations
+                 GROUP BY sales_return_id
+               ) a ON a.sales_return_id = sr.id
+               WHERE sr.return_type = 'independent'
+                 AND sr.sales_id IS NULL
+                 AND sr.challan_id IS NULL
+                 ${activeSrCondPrev}
+                 AND GREATEST(0, COALESCE(sr.quantity, 0) - COALESCE(a.allocated_qty, 0)) > 0
+               ORDER BY sr.receive_date DESC, sr.created_at DESC`
+            : `SELECT sr.*,
+                 0::int AS allocated_qty,
+                 COALESCE(sr.quantity, 0)::int AS remaining_independent_qty
+               FROM sales_returns sr
+               WHERE sr.return_type = 'independent'
+                 AND sr.sales_id IS NULL
+                 AND sr.challan_id IS NULL
+                 ${activeSrCondPrev}
+                 AND COALESCE(sr.quantity, 0) > 0
+               ORDER BY sr.receive_date DESC, sr.created_at DESC`,
+        );
+
+        const orderClients = new Set(
+          salesRows.map((s) => String(s.customer || "").trim().toLowerCase()),
+        );
+        for (const ret of indepRes.rows) {
+          const matchingChallans = challanDetails.filter((ch) => {
+            if (ch.remainingEligibleQty <= 0) return false;
+            const prodOk =
+              ret.product_id && ch.productId
+                ? String(ret.product_id) === String(ch.productId)
+                : normProd(ret.product_name) === normProd(ch.product);
+            const batchOk =
+              ret.batch_id && ch.batchId
+                ? String(ret.batch_id) === String(ch.batchId)
+                : normBatch(ret.batch_no) === normBatch(ch.batchNo);
+            return prodOk && batchOk;
+          });
+          if (matchingChallans.length > 0) {
+            candidateIndependentReturns.push({
+              id: ret.id,
+              clientName: ret.client_name,
+              clientPhone: ret.client_phone,
+              receiveDate: ret.receive_date,
+              productName: ret.product_name,
+              productId: ret.product_id || null,
+              batchNo: ret.batch_no || "0",
+              batchId: ret.batch_id || null,
+              totalQuantity: Number(ret.quantity || 0),
+              allocatedQty: Number(ret.allocated_qty || 0),
+              remainingIndependentQty: Number(ret.remaining_independent_qty || 0),
+              notes: ret.notes || "",
+              clientMatches: orderClients.has(
+                String(ret.client_name || "").trim().toLowerCase(),
+              ),
+              matchingChallans: matchingChallans.map((mc) => ({
+                challanId: mc.id,
+                challanNo: mc.challanNo,
+                status: mc.status,
+                remainingEligibleQty: mc.remainingEligibleQty,
+              })),
+            });
+          }
+        }
+      }
+
+      const existingReturns = [
+        ...linkedRetRes.rows.map((r) => ({
+          id: r.id,
+          source: "sales_linked",
+          receiveDate: r.receive_date,
+          clientName: r.client_name,
+          productName: r.product_name,
+          batchNo: r.batch_no || "0",
+          quantity: Number(r.quantity || 0),
+          challanId: r.challan_id,
+          challanNo: r.linked_challan_no || r.challan_no || null,
+        })),
+        ...allocRows.map((a) => ({
+          id: a.id,
+          salesReturnId: a.sales_return_id,
+          source: "allocated_independent",
+          receiveDate: a.receive_date,
+          clientName: a.client_name,
+          productName: a.product_name,
+          batchNo: a.batch_no || "0",
+          quantity: Number(a.allocated_qty || 0),
+          challanId: a.challan_id,
+          challanNo: a.challan_no,
+        })),
+      ];
+
+      // Exact backend calculation matching computeChallanCancelRestoration
+      const cancelTrack = createCancelReturnTracker();
+      let existingLinkedAndAllocatedQty = 0;
+      let outstandingRestoreWithoutNewAlloc = 0;
+      for (const ch of activeChallans) {
+        const calc = await computeChallanCancelRestoration(client, ch, cancelTrack);
+        existingLinkedAndAllocatedQty += calc.linkedReturnedQty;
+        outstandingRestoreWithoutNewAlloc += calc.restoreQty;
+      }
+      for (const sale of salesRows) {
+        if (sale.status === "Cancelled") continue;
+        const activeCovered = activeChallanQtyBySale.get(String(sale.id)) || 0;
+        const unchallaned = Math.max(
+          0,
+          Number(sale.ordered_qty || 0) -
+            Number(sale.cancelled_qty || 0) -
+            activeCovered,
+        );
+        if (unchallaned > 0) {
+          const calc = await computeChallanCancelRestoration(
+            client,
+            {
+              id: sale.id,
+              sales_id: sale.id,
+              customer: sale.customer,
+              product: sale.product,
+              batch_no: sale.batch_no,
+              quantity: unchallaned,
+            },
+            cancelTrack,
+          );
+          existingLinkedAndAllocatedQty += calc.linkedReturnedQty;
+          outstandingRestoreWithoutNewAlloc += calc.restoreQty;
+        }
+      }
+
+      const totalActiveChallanQty = challanDetails.reduce(
+        (sum, c) => sum + c.quantity,
+        0,
+      );
+
+      return {
+        orderNo: resolvedOrderNo,
+        customer: salesRows[0]?.customer || "",
+        orderedQty: salesRows.reduce((s, r) => s + Number(r.ordered_qty || 0), 0),
+        deliveredQty: salesRows.reduce((s, r) => s + Number(r.delivered_qty || 0), 0),
+        pendingQty: salesRows.reduce((s, r) => s + Number(r.pending_qty || 0), 0),
+        cancelledQty: salesRows.reduce((s, r) => s + Number(r.cancelled_qty || 0), 0),
+        unchallanedPendingQty,
+        allocationSupported: hasAllocTable,
+        challans: challanDetails,
+        existingReturns,
+        candidateIndependentReturns,
+        calculation: {
+          totalActiveOrderQty: totalActiveChallanQty + unchallanedPendingQty,
+          totalActiveChallanQty,
+          unchallanedPendingQty,
+          existingLinkedAndAllocatedQty,
+          outstandingRestoreWithoutNewAlloc,
+        },
+      };
+    });
+
+    res.json(preview);
+  } catch (err) {
+    if (!err.statusCode || err.statusCode >= 500) {
+      console.error("GET /api/sales/:id/cancel-preview error:", err);
+    }
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+}
+
+app.get("/api/sales/:id/cancel-preview", async (req, res) => {
+  await handleCancelSalesOrderPreview(req, req.params.id, res);
+});
+
+app.get("/api/orders/group/:orderNo/cancel-preview", async (req, res) => {
+  await handleCancelSalesOrderPreview(req, req.params.orderNo, res);
+});
+
 // Cancel a pending delivery group (from the Pending Deliveries page)
 app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
   const { groupKey } = req.params;
+  const actor = resolveActor(req);
   try {
+    let alreadyCancelled = false;
     await db.withTransaction(async (client) => {
-      // 1. Check if groupKey is an active P- challan
+      // 1. Discover sales_ids for P- challan first so sales are locked BEFORE challans
+      const prePendingRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC",
+        [groupKey],
+      );
+      if (prePendingRes.rows.length > 0) {
+        const discoveredSalesIds = Array.from(
+          new Set(prePendingRes.rows.map((r) => r.sales_id).filter(Boolean)),
+        ).sort();
+        if (discoveredSalesIds.length > 0) {
+          await client.query(
+            "SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+            [discoveredSalesIds],
+          );
+        }
+      }
+
       const pChallanRes = await client.query(
-        "SELECT * FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE",
+        "SELECT * FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
         [groupKey],
       );
 
       if (pChallanRes.rows.length > 0) {
+        const activeNonDelivered = pChallanRes.rows.filter(
+          (item) =>
+            !item.is_cancelled &&
+            item.status !== "Cancelled" &&
+            item.status !== "Delivered",
+        );
+        if (activeNonDelivered.length === 0) {
+          const hasDelivered = pChallanRes.rows.some(
+            (item) => !item.is_cancelled && item.status === "Delivered",
+          );
+          if (hasDelivered) {
+            const err = new Error(
+              `Challan ${groupKey} has already been delivered; use Cancel Order instead.`,
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          alreadyCancelled = true;
+          return;
+        }
+
+        const affectedSalesIds = Array.from(
+          new Set(pChallanRes.rows.map((r) => r.sales_id).filter(Boolean)),
+        ).sort();
+
+        const pendingCancelDate = getIstDateString();
+        const pendingTrack = createCancelReturnTracker();
+
         for (const item of pChallanRes.rows) {
+          if (
+            item.is_cancelled ||
+            item.status === "Cancelled" ||
+            item.status === "Delivered"
+          ) {
+            continue;
+          }
           const stockCategory = item.stock_category || "Available";
-          const restoreQty = Number(item.quantity || 0);
+          const { restoreQty } = await computeChallanCancelRestoration(
+            client,
+            item,
+            pendingTrack,
+          );
           if (restoreQty > 0) {
             await restoreStock(
               item.product,
@@ -6875,56 +10163,33 @@ app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
               restoreQty,
               stockCategory,
               client,
+              {
+                sourceType: "pending_cancel_restore",
+                sourceId: item.id,
+                idempotencyPrefix: `pending_cancel:ch:${item.id}`,
+                batchId: item.batch_id || null,
+                productId: item.product_id || null,
+                effectiveDate: pendingCancelDate,
+                notes: `Cancelled pending challan ${groupKey}`,
+                actor,
+              },
             );
           }
           await client.query(
-            "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2",
+            "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
             [restoreQty, item.id],
           );
+        }
 
-          if (item.sales_id) {
-            const sId = item.sales_id;
-            const delRes = await client.query(
-              "SELECT COALESCE(SUM(quantity), 0) as del_sum FROM challans WHERE sales_id = $1 AND status = 'Delivered' AND is_cancelled = FALSE",
-              [sId],
-            );
-            const actualDelivered = Number(delRes.rows[0].del_sum || 0);
-
-            const otherActiveRes = await client.query(
-              "SELECT COALESCE(SUM(quantity), 0) as active_sum FROM challans WHERE sales_id = $1 AND status != 'Delivered' AND is_cancelled = FALSE",
-              [sId],
-            );
-            const otherActiveQty = Number(
-              otherActiveRes.rows[0].active_sum || 0,
-            );
-
-            const newOrderedQty = actualDelivered + otherActiveQty;
-
-            if (newOrderedQty === 0) {
-              await client.query(
-                "UPDATE sales SET ordered_qty = 0, delivered_qty = 0, pending_qty = 0, total_price = 0, status = 'Cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-                [sId],
-              );
-            } else if (otherActiveQty === 0) {
-              await client.query(
-                "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE id = $4",
-                [actualDelivered, actualDelivered, actualDelivered, sId],
-              );
-            } else {
-              const newStatus = actualDelivered > 0 ? "Partial" : "Confirmed";
-              await client.query(
-                "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
-                [newOrderedQty, actualDelivered, newOrderedQty, newStatus, sId],
-              );
-            }
-          }
+        for (const sId of affectedSalesIds) {
+          await recomputeSaleStateAfterCancel(client, sId);
         }
         return;
       }
 
       // 2. If not found by challan_no, search sales by order_no or ID
       const salesRes = await client.query(
-        "SELECT * FROM sales WHERE (order_no = $1 OR id::text = $1) AND status != 'Cancelled'",
+        "SELECT * FROM sales WHERE (order_no = $1 OR id::text = $1) ORDER BY created_at ASC, id ASC FOR UPDATE",
         [groupKey],
       );
 
@@ -6934,17 +10199,37 @@ app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
         throw err;
       }
 
-      for (const sale of salesRes.rows) {
-        const pItems = await client.query(
-          "SELECT * FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%' AND is_cancelled = FALSE",
+      const activeSales = salesRes.rows.filter((s) => s.status !== "Cancelled");
+      if (activeSales.length === 0) {
+        alreadyCancelled = true;
+        return;
+      }
+
+      const branch2CancelDate = getIstDateString();
+      const branch2Track = createCancelReturnTracker();
+      for (const sale of activeSales) {
+        const allChForSaleRes = await client.query(
+          "SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
           [sale.id],
         );
+        const pItems = allChForSaleRes.rows.filter(
+          (c) => c.challan_no && c.challan_no.startsWith("P-") && c.status !== "Delivered",
+        );
+        const activeOtherQty = allChForSaleRes.rows
+          .filter(
+            (c) =>
+              !(c.challan_no && c.challan_no.startsWith("P-")) &&
+              c.status !== "Delivered",
+          )
+          .reduce((sum, c) => sum + Number(c.quantity || 0), 0);
 
-        let pendingQtyToRestore = Number(sale.pending_qty || 0);
-
-        if (pItems.rows.length > 0) {
-          for (const pi of pItems.rows) {
-            const restoreQty = Number(pi.quantity || 0);
+        if (pItems.length > 0) {
+          for (const pi of pItems) {
+            const { restoreQty } = await computeChallanCancelRestoration(
+              client,
+              pi,
+              branch2Track,
+            );
             if (restoreQty > 0) {
               await restoreStock(
                 pi.product,
@@ -6952,67 +10237,79 @@ app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
                 restoreQty,
                 pi.stock_category || "Available",
                 client,
+                {
+                  sourceType: "pending_cancel_restore",
+                  sourceId: pi.id,
+                  idempotencyPrefix: `pending_cancel:ch:${pi.id}`,
+                  batchId: pi.batch_id || null,
+                  productId: pi.product_id || null,
+                  effectiveDate: branch2CancelDate,
+                  notes: `Cancelled pending order ${groupKey} draft ${pi.challan_no}`,
+                  actor,
+                },
               );
             }
             await client.query(
-              "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2",
+              "UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1, cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
               [restoreQty, pi.id],
             );
           }
-        } else if (pendingQtyToRestore > 0) {
-          await restoreStock(
-            sale.product,
-            sale.batch_no || "0",
-            pendingQtyToRestore,
-            sale.stock_category || "Available",
-            client,
-          );
-        }
-
-        const delRes = await client.query(
-          "SELECT COALESCE(SUM(quantity), 0) as del_sum FROM challans WHERE sales_id = $1 AND status = 'Delivered' AND is_cancelled = FALSE",
-          [sale.id],
-        );
-        const actualDelivered = Number(delRes.rows[0].del_sum || 0);
-
-        const otherActiveRes = await client.query(
-          "SELECT COALESCE(SUM(quantity), 0) as active_sum FROM challans WHERE sales_id = $1 AND status != 'Delivered' AND is_cancelled = FALSE",
-          [sale.id],
-        );
-        const otherActiveQty = Number(otherActiveRes.rows[0].active_sum || 0);
-
-        const newOrderedQty = actualDelivered + otherActiveQty;
-
-        if (newOrderedQty === 0) {
-          await client.query(
-            "UPDATE sales SET ordered_qty = 0, delivered_qty = 0, pending_qty = 0, total_price = 0, status = 'Cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-            [sale.id],
-          );
-        } else if (otherActiveQty === 0) {
-          await client.query(
-            "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = 'Delivered', updated_at = CURRENT_TIMESTAMP WHERE id = $4",
-            [actualDelivered, actualDelivered, actualDelivered, sale.id],
-          );
         } else {
-          const newStatus = actualDelivered > 0 ? "Partial" : "Confirmed";
-          await client.query(
-            "UPDATE sales SET ordered_qty = $1, delivered_qty = $2, pending_qty = 0, total_price = ($3 * COALESCE(rate, 0)), status = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
-            [newOrderedQty, actualDelivered, newOrderedQty, newStatus, sale.id],
+          // Only restore genuine unchallaned pending stock; subtract any linked returns
+          const rawUnchallanedPending = Math.max(
+            0,
+            Number(sale.pending_qty || 0) - activeOtherQty,
           );
+          const { restoreQty: unchallanedPendingQty } =
+            await computeChallanCancelRestoration(
+              client,
+              {
+                id: sale.id,
+                sales_id: sale.id,
+                customer: sale.customer,
+                product: sale.product,
+                batch_no: sale.batch_no,
+                quantity: rawUnchallanedPending,
+              },
+              branch2Track,
+            );
+          if (unchallanedPendingQty > 0) {
+            await restoreStock(
+              sale.product,
+              sale.batch_no || "0",
+              unchallanedPendingQty,
+              sale.stock_category || "Available",
+              client,
+              {
+                sourceType: "pending_cancel_restore",
+                sourceId: sale.id,
+                idempotencyPrefix: `pending_cancel:sale:${sale.id}`,
+                batchId: sale.batch_id || null,
+                productId: sale.product_id || null,
+                effectiveDate: branch2CancelDate,
+                notes: `Cancelled unchallaned pending order ${groupKey}`,
+                actor,
+              },
+            );
+          }
         }
+
+        await recomputeSaleStateAfterCancel(client, sale.id);
       }
     });
 
-    await logAudit(req, {
-      module: "challans",
-      action: "CANCEL",
-      entityType: "pending_order_group",
-      entityId: groupKey,
-      entityName: groupKey,
-      summary: `Cancelled pending delivery group ${groupKey}`,
-    });
+    if (!alreadyCancelled) {
+      await logAudit(req, {
+        module: "challans",
+        action: "CANCEL",
+        entityType: "pending_order_group",
+        entityId: groupKey,
+        entityName: groupKey,
+        summary: `Cancelled pending delivery group ${groupKey}`,
+      });
+    }
 
-    res.json({ success: true });
+    res.json({ success: true, ...(alreadyCancelled ? { alreadyCancelled: true } : {}) });
   } catch (err) {
     console.error("PUT /api/pending-orders/group/:groupKey/cancel error:", err);
     res.status(err.statusCode || 500).json({ error: err.message });
@@ -7022,6 +10319,7 @@ app.put("/api/pending-orders/group/:groupKey/cancel", async (req, res) => {
 // Update an already-delivered order by replacing products and adjusting stock directly
 app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
   const { challanNumber } = req.params;
+  const actor = resolveActor(req);
   const {
     customer,
     client_name,
@@ -7039,7 +10337,7 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
   try {
     const deliveredResult = await db.withTransaction(async (client) => {
       let existingRes = await client.query(
-        "SELECT * FROM challans WHERE LOWER(TRIM(challan_no)) = LOWER(TRIM($1)) AND is_cancelled = FALSE",
+        "SELECT * FROM challans WHERE LOWER(TRIM(challan_no)) = LOWER(TRIM($1)) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
         [challanNumber],
       );
       let existingItems = existingRes.rows;
@@ -7051,14 +10349,14 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
         );
         if (salesIds.length > 0) {
           const sRes = await client.query(
-            "SELECT * FROM sales WHERE id = ANY($1::uuid[])",
+            "SELECT * FROM sales WHERE id = ANY($1::uuid[]) ORDER BY created_at ASC, id ASC FOR UPDATE",
             [salesIds],
           );
           salesResRows = sRes.rows;
         }
       } else {
         const salesRes = await client.query(
-          "SELECT * FROM sales WHERE order_no = $1",
+          "SELECT * FROM sales WHERE order_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
           [challanNumber],
         );
         if (salesRes.rows.length === 0) {
@@ -7068,7 +10366,7 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
         }
         salesResRows = salesRes.rows;
         const chRes = await client.query(
-          "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE",
+          "SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE ORDER BY created_at ASC, id ASC FOR UPDATE",
           [salesResRows.map((s) => s.id)],
         );
         existingItems = chRes.rows;
@@ -7196,6 +10494,15 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
               qtyToRestore,
               ei.stock_category || "Available",
               client,
+              {
+                sourceType: "delivered_edit_remove_restore",
+                sourceId: ei.sales_id || ei.id,
+                batchId: ei.batch_id || null,
+                productId: ei.product_id || null,
+                effectiveDate: date || new Date().toISOString().slice(0, 10),
+                notes: `Delivered challan ${challanNumber} non-delivered line removal`,
+                actor,
+              },
             );
           }
           await client.query("DELETE FROM challans WHERE id = $1", [ei.id]);
@@ -7246,8 +10553,14 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
             : null;
 
         let actualBatchNo = batchNo;
+        let swapPreCreatedSaleId = null;
+        let newDeliveredChallanId = null;
         if (existingChallanItem) {
           const oldQty = Number(existingChallanItem.quantity || 0);
+          const slotSaleSourceId =
+            existingSaleItem?.id ||
+            existingChallanItem.sales_id ||
+            existingChallanItem.id;
           const sameProduct =
             (existingChallanItem.product || "").trim().toLowerCase() ===
             targetProdName.toLowerCase();
@@ -7269,8 +10582,19 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                 qtyDelta,
                 stockCategory,
                 client,
+                {
+                  sourceType: "delivered_edit_deduct",
+                  sourceId: slotSaleSourceId,
+                  effectiveDate: date || new Date().toISOString().slice(0, 10),
+                  notes: `Delivered challan ${challanNumber} quantity increase`,
+                  actor,
+                },
               );
-              await resolveNegativeStock(targetProdName, client);
+              await resolveNegativeStock(targetProdName, client, {
+                sourceId: slotSaleSourceId,
+                effectiveDate: date || new Date().toISOString().slice(0, 10),
+                actor,
+              });
             } else {
               actualBatchNo = existingChallanItem.batch_no || batchNo || null;
             }
@@ -7283,28 +10607,91 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
                 oldQty,
                 existingChallanItem.stock_category || "Available",
                 client,
+                {
+                  sourceType: "delivered_edit_restore",
+                  sourceId: slotSaleSourceId,
+                  batchId: existingChallanItem.batch_id || null,
+                  productId: existingChallanItem.product_id || null,
+                  effectiveDate: date || new Date().toISOString().slice(0, 10),
+                  notes: `Delivered challan ${challanNumber} line swap restore`,
+                  actor,
+                },
               );
-              await resolveNegativeStock(existingChallanItem.product, client);
+              await resolveNegativeStock(existingChallanItem.product, client, {
+                sourceId: slotSaleSourceId,
+                effectiveDate: date || new Date().toISOString().slice(0, 10),
+                actor,
+              });
             }
+
+            let deductSourceType = "delivered_edit_deduct";
+            let deductSourceId = slotSaleSourceId;
+            if (existingSaleItem && targetProdName !== existingSaleItem.product) {
+              const otherChSwapRes = await client.query(
+                "SELECT id FROM challans WHERE sales_id = $1 AND id != $2 AND is_cancelled = FALSE",
+                [existingSaleItem.id, existingChallanItem.id || 0],
+              );
+              if (otherChSwapRes.rows.length > 0) {
+                const targetSaleLookup = await client.query(
+                  "SELECT id FROM sales WHERE order_no = $1 AND LOWER(TRIM(product)) = LOWER(TRIM($2))",
+                  [parentOrderNo, targetProdName],
+                );
+                if (targetSaleLookup.rows.length > 0) {
+                  deductSourceId = targetSaleLookup.rows[0].id;
+                } else {
+                  swapPreCreatedSaleId = uid();
+                  deductSourceId = swapPreCreatedSaleId;
+                  deductSourceType = "sale_create";
+                }
+              }
+            }
+
             actualBatchNo = await deductStock(
               targetProdName,
               batchNo,
               newRequestedQty,
               stockCategory,
               client,
+              {
+                sourceType: deductSourceType,
+                sourceId: deductSourceId,
+                effectiveDate: date || new Date().toISOString().slice(0, 10),
+                notes: `Delivered challan ${challanNumber} line swap deduction`,
+                actor,
+              },
             );
-            await resolveNegativeStock(targetProdName, client);
+            await resolveNegativeStock(targetProdName, client, {
+              sourceId: deductSourceId,
+              effectiveDate: date || new Date().toISOString().slice(0, 10),
+              actor,
+            });
           }
         } else {
           // New line added to delivered challan
+          newDeliveredChallanId = !item.salesId ? uid() : null;
+          const newLineSourceId = item.salesId || newDeliveredChallanId;
+          const newLineSourceType = item.salesId
+            ? "delivered_edit_deduct"
+            : "sale_create";
           actualBatchNo = await deductStock(
             targetProdName,
             batchNo,
             newRequestedQty,
             stockCategory,
             client,
+            {
+              sourceType: newLineSourceType,
+              sourceId: newLineSourceId,
+              effectiveDate: date || new Date().toISOString().slice(0, 10),
+              notes: `Delivered challan ${challanNumber} new line`,
+              actor,
+            },
           );
-          await resolveNegativeStock(targetProdName, client);
+          await resolveNegativeStock(targetProdName, client, {
+            sourceId: newLineSourceId,
+            effectiveDate: date || new Date().toISOString().slice(0, 10),
+            actor,
+          });
         }
 
         const effectiveDelBatchNo = actualBatchNo || batchNo || null;
@@ -7391,11 +10778,13 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           if (targetSaleRes.rows.length > 0) {
             targetSaleId = targetSaleRes.rows[0].id;
           } else {
+            const newSaleId = swapPreCreatedSaleId || uid();
             const newSaleRes = await client.query(
               `INSERT INTO sales 
-                 (order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at) 
-               VALUES ($1, $2, $3, $4, $5, $6, $6, 0, $7, 0, $8, $9, 'Standard', $10, $11, 'Delivered', $12, 0, $13, $14, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id`,
+                 (id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, product_id, batch_id, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 0, $8, 0, $9, $10, 'Standard', $11, $12, 'Delivered', $13, 0, $14, $15, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id`,
               [
+                newSaleId,
                 parentOrderNo,
                 finalCustomer,
                 client_phone || existingSaleItem.client_phone || "",
@@ -7454,10 +10843,11 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
         } else {
           // Newly added item to delivered challan group
           await client.query(
-            `INSERT INTO challans 
-               (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Delivered', $8, $9, $10, $11, $12, FALSE, FALSE, FALSE)`,
+            `INSERT INTO challans
+               (id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, product_id, batch_id, is_printed, is_built, is_cancelled)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Delivered', $9, $10, $11, $12, $13, FALSE, FALSE, FALSE)`,
             [
+              newDeliveredChallanId || uid(),
               challanNumber,
               item.salesId || null,
               finalCustomer,
@@ -7500,9 +10890,11 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           pendingChRes.rows[0].pending_sum || 0,
         );
 
+        const cancelledQty = Number(sale.cancelled_qty || 0);
         const shouldPreserveOrdered =
           preserveOrderedQty ||
           reopenPending ||
+          cancelledQty > 0 ||
           items.some(
             (it) =>
               (it.salesId === sId || it.id === sId) &&
@@ -7516,11 +10908,11 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
           const origOrdered = Number(sale.ordered_qty || 0);
           newOrderedQty = Math.max(
             origOrdered,
-            actualDelivered + activePendingChallansQty,
+            actualDelivered + activePendingChallansQty + cancelledQty,
           );
           newPendingQty = Math.max(
             activePendingChallansQty,
-            Math.max(0, newOrderedQty - actualDelivered),
+            Math.max(0, newOrderedQty - actualDelivered - cancelledQty),
           );
         } else {
           // When editing delivered orders, the fulfilled order quantity is synchronized to actualDelivered plus any active pending drafts
@@ -7530,8 +10922,9 @@ app.put("/api/delivered-orders/group/:challanNumber", async (req, res) => {
 
         let newStatus = "Pending";
         if (
-          actualDelivered >= newOrderedQty &&
-          activePendingChallansQty === 0
+          actualDelivered >= Math.max(0, newOrderedQty - cancelledQty) &&
+          activePendingChallansQty === 0 &&
+          actualDelivered > 0
         ) {
           newStatus = "Delivered";
         } else if (actualDelivered > 0) {
@@ -7587,7 +10980,7 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
         const validIds = salesIds.filter((id) => Boolean(id));
         if (validIds.length > 0) {
           const salesRes = await client.query(
-            "SELECT * FROM sales WHERE id = ANY($1::uuid[]) AND status != 'Cancelled' AND pending_qty > 0",
+            "SELECT * FROM sales WHERE id = ANY($1::uuid[]) AND status != 'Cancelled' AND pending_qty > 0 ORDER BY id ASC FOR UPDATE",
             [validIds],
           );
           salesRows = salesRes.rows;
@@ -7596,7 +10989,7 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
 
       if (salesRows.length === 0 && orderNo) {
         const salesRes = await client.query(
-          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' AND pending_qty > 0",
+          "SELECT * FROM sales WHERE order_no = $1 AND status != 'Cancelled' AND pending_qty > 0 ORDER BY id ASC FOR UPDATE",
           [orderNo],
         );
         salesRows = salesRes.rows;
@@ -7608,14 +11001,25 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
         throw err;
       }
 
-      // Check if a P- draft challan already exists for any of these sales
-      const existingPChallans = await client.query(
-        `SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND challan_no LIKE 'P-%' AND is_cancelled = FALSE AND status = 'Pending'`,
+      // Lock all challans for the matched sales rows to serialize concurrent generation
+      const lockedChallansRes = await client.query(
+        `SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
         [salesRows.map((s) => s.id)],
       );
+      const activeLockedChallans = lockedChallansRes.rows.filter(
+        (ch) => !ch.is_cancelled && ch.status !== "Cancelled",
+      );
 
-      if (existingPChallans.rows.length > 0) {
-        return existingPChallans.rows;
+      // Check if a P- draft challan already exists for any of these sales
+      const existingPChallans = activeLockedChallans.filter(
+        (ch) =>
+          ch.challan_no &&
+          ch.challan_no.startsWith("P-") &&
+          ch.status === "Pending",
+      );
+
+      if (existingPChallans.length > 0) {
+        return existingPChallans;
       }
 
       // Generate a single P- draft challan number for all pending items in this order
@@ -7641,16 +11045,30 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
       const createdChallans = [];
 
       for (const sale of salesRows) {
-        // Calculate covered qty by active (non-delivered, non-cancelled) challans
-        const coveredRes = await client.query(
-          `SELECT SUM(quantity) as sum FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE AND status != 'Delivered'`,
-          [sale.id],
+        const saleActiveChallans = activeLockedChallans.filter(
+          (ch) => ch.sales_id === sale.id,
         );
-        const coveredQty = Number(coveredRes.rows[0]?.sum || 0);
-        const unhandledQty = Math.max(
+        const deliveredInActive = saleActiveChallans
+          .filter((ch) => ch.status === "Delivered")
+          .reduce((sum, ch) => sum + Number(ch.quantity || 0), 0);
+        const effectiveDelivered = Math.max(
+          Number(sale.delivered_qty || 0),
+          deliveredInActive,
+        );
+        const derivedRemaining = Math.max(
           0,
-          Number(sale.pending_qty || 0) - coveredQty,
+          Number(sale.ordered_qty || 0) -
+            effectiveDelivered -
+            Math.max(0, Number(sale.cancelled_qty || 0)),
         );
+        const authoritativePending =
+          sale.pending_qty !== null && sale.pending_qty !== undefined
+            ? Math.min(derivedRemaining, Math.max(0, Number(sale.pending_qty)))
+            : derivedRemaining;
+        const coveredQty = saleActiveChallans
+          .filter((ch) => ch.status !== "Delivered")
+          .reduce((sum, ch) => sum + Number(ch.quantity || 0), 0);
+        const unhandledQty = Math.max(0, authoritativePending - coveredQty);
 
         if (unhandledQty > 0) {
           const fallbackIdentity = !sale.batch_id
@@ -7677,6 +11095,14 @@ app.post("/api/challans/group/generate-pending", async (req, res) => {
           );
           createdChallans.push(insRes.rows[0]);
         }
+      }
+
+      if (createdChallans.length === 0) {
+        const err = new Error(
+          "No remaining pending quantity available for this sales order.",
+        );
+        err.statusCode = 409;
+        throw err;
       }
 
       return createdChallans;
@@ -7706,13 +11132,32 @@ app.put("/api/challans/group/:challanNumber/confirm", async (req, res) => {
   const { challanNumber } = req.params;
   try {
     await db.withTransaction(async (client) => {
+      const preChRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE challan_no = $1 ORDER BY id ASC",
+        [challanNumber],
+      );
+      if (preChRes.rows.length === 0) {
+        const err = new Error("No confirmable challan items found.");
+        err.statusCode = 404;
+        throw err;
+      }
+      const salesIds = Array.from(
+        new Set(preChRes.rows.map((c) => c.sales_id).filter(Boolean)),
+      ).sort();
+      if (salesIds.length > 0) {
+        await client.query(
+          "SELECT id FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+          [salesIds],
+        );
+      }
+
       const challanRes = await client.query(
-        "SELECT * FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE AND status != 'Delivered'",
+        "SELECT * FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE AND status = 'Pending' ORDER BY id ASC FOR UPDATE",
         [challanNumber],
       );
       if (challanRes.rows.length === 0) {
         const err = new Error("No confirmable challan items found.");
-        err.statusCode = 404;
+        err.statusCode = 409;
         throw err;
       }
       // Update all items to Confirmed and refresh updated_at
@@ -7720,10 +11165,6 @@ app.put("/api/challans/group/:challanNumber/confirm", async (req, res) => {
         "UPDATE challans SET status = 'Confirmed', updated_at = CURRENT_TIMESTAMP WHERE challan_no = $1 AND is_cancelled = FALSE AND status = 'Pending'",
         [challanNumber],
       );
-      // Update related sales to Confirmed (if Pending) and refresh updated_at on all related sales
-      const salesIds = [
-        ...new Set(challanRes.rows.map((c) => c.sales_id).filter(Boolean)),
-      ];
       for (const sid of salesIds) {
         await client.query(
           "UPDATE sales SET status = CASE WHEN status = 'Pending' THEN 'Confirmed' ELSE status END, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
@@ -7755,64 +11196,90 @@ app.put("/api/challans/group/:challanNumber/deliver", async (req, res) => {
   const { challanNumber } = req.params;
   const { deliveryDate, deliveredAt } = req.body || {};
   const effectiveDeliveredAt = deliveredAt ? new Date(deliveredAt) : new Date();
-  const effectiveDeliveryDate = deliveryDate ? String(deliveryDate).slice(0, 10) : effectiveDeliveredAt.toISOString().slice(0, 10);
+  const effectiveDeliveryDate = deliveryDate ? String(deliveryDate).slice(0, 10) : getIstDateString(effectiveDeliveredAt);
 
   try {
     await db.withTransaction(async (client) => {
-      const challanRes = await client.query(
-        "SELECT * FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE AND status != 'Delivered'",
+      // Canonical lock order: lock sales (sorted) BEFORE challans (sorted)
+      const preChRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC",
         [challanNumber],
       );
-      if (challanRes.rows.length === 0) {
+      if (preChRes.rows.length === 0) {
+        const err = new Error("No deliverable challan items found.");
+        err.statusCode = 404;
+        throw err;
+      }
+      const discoveredSalesIds = Array.from(
+        new Set(preChRes.rows.map((r) => r.sales_id).filter(Boolean)),
+      ).sort();
+      const lockedSalesMap = new Map();
+      if (discoveredSalesIds.length > 0) {
+        const lockedSalesRes = await client.query(
+          "SELECT * FROM sales WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+          [discoveredSalesIds],
+        );
+        for (const s of lockedSalesRes.rows) {
+          lockedSalesMap.set(String(s.id), s);
+        }
+      }
+
+      const allChallanRes = await client.query(
+        "SELECT * FROM challans WHERE challan_no = $1 ORDER BY created_at ASC, id ASC FOR UPDATE",
+        [challanNumber],
+      );
+      if (allChallanRes.rows.length === 0) {
         const err = new Error("No deliverable challan items found.");
         err.statusCode = 404;
         throw err;
       }
 
-      for (const challan of challanRes.rows) {
-        const quantityToDeliver = Number(challan.quantity || 0);
-        if (quantityToDeliver <= 0) {
-          await client.query("DELETE FROM challans WHERE id = $1", [
-            challan.id,
-          ]);
-          continue;
-        }
-        const stockCategory = challan.stock_category || "Available";
-        const productName = challan.product;
-        const batchNo = challan.batch_no;
+      const deliverableRows = allChallanRes.rows.filter(
+        (c) =>
+          !c.is_cancelled &&
+          c.status !== "Cancelled" &&
+          c.status !== "Delivered",
+      );
+      if (deliverableRows.length === 0) {
+        const hasAlreadyDelivered = allChallanRes.rows.some(
+          (c) => !c.is_cancelled && c.status === "Delivered",
+        );
+        const err = new Error(
+          hasAlreadyDelivered
+            ? "Challan group is already delivered."
+            : "Cannot deliver a cancelled challan.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
 
-        const lastBatchNo = batchNo;
-
-        // Update related sale
+      for (const challan of deliverableRows) {
         if (challan.sales_id) {
-          const saleRes = await client.query(
-            "SELECT * FROM sales WHERE id = $1",
+          const freshSaleRes = await client.query(
+            "SELECT * FROM sales WHERE id = $1 FOR UPDATE",
             [challan.sales_id],
           );
-          if (saleRes.rows.length > 0) {
-            const sale = saleRes.rows[0];
-            const newDeliveredQty =
-              Number(sale.delivered_qty || 0) + quantityToDeliver;
-            const newPendingQty = Math.max(
-              0,
-              Number(sale.pending_qty || 0) - quantityToDeliver,
-            );
-            let newStatus = "Pending";
-            if (newDeliveredQty >= Number(sale.ordered_qty))
-              newStatus = "Delivered";
-            else if (newDeliveredQty > 0) newStatus = "Partial";
-            await client.query(
-              "UPDATE sales SET delivered_qty = $1, pending_qty = $2, status = $3, delivered_at = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
-              [newDeliveredQty, newPendingQty, newStatus, effectiveDeliveredAt, challan.sales_id],
-            );
+          const sale =
+            freshSaleRes.rows[0] ||
+            lockedSalesMap.get(String(challan.sales_id)) ||
+            null;
+          await validateAndDeliverChallan(client, sale, challan, {
+            effectiveDeliveredAt,
+            effectiveDeliveryDate,
+          });
+        } else {
+          const quantityToDeliver = Number(challan.quantity || 0);
+          if (quantityToDeliver <= 0) {
+            await client.query("DELETE FROM challans WHERE id = $1", [
+              challan.id,
+            ]);
+            continue;
           }
+          await client.query(
+            "UPDATE challans SET status = 'Delivered', batch_no = $1, delivered_at = $2, delivery_date = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4",
+            [challan.batch_no || "0", effectiveDeliveredAt, effectiveDeliveryDate, challan.id],
+          );
         }
-
-        // Mark challan item as Delivered
-        await client.query(
-          "UPDATE challans SET status = 'Delivered', batch_no = $1, delivered_at = $2, delivery_date = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4",
-          [lastBatchNo || batchNo || "0", effectiveDeliveredAt, effectiveDeliveryDate, challan.id],
-        );
       }
     });
 
@@ -7829,7 +11296,7 @@ app.put("/api/challans/group/:challanNumber/deliver", async (req, res) => {
     res.json({ success: true, deliveryDate: effectiveDeliveryDate });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("PUT /api/challans/group/deliver error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -7860,70 +11327,109 @@ app.put("/api/challans/group/:challanNumber/bill", async (req, res) => {
   }
 });
 
-// Delete entire challan group by challanNo (safe – only for cancelled/pending rows)
+// Delete entire challan group by challanNo (safe – only after cancellation so stock movements are preserved)
 app.delete("/api/challans/group/:challanNumber", async (req, res) => {
   const { challanNumber } = req.params;
   try {
-    const existing = await db.query(
-      "SELECT * FROM challans WHERE challan_no = $1",
-      [challanNumber],
-    );
-    if (existing.rows.length === 0)
-      return res.status(404).json({ error: "Challan not found" });
-    // Safety: refuse to delete delivered, non-cancelled challans
-    const hasActiveDelivered = existing.rows.some(
-      (r) => r.status === "Delivered" && !r.is_cancelled,
-    );
-    if (hasActiveDelivered)
-      return res
-        .status(400)
-        .json({ error: "Cannot delete a delivered challan." });
-    // Delete the challan group
-    await db.query("DELETE FROM challans WHERE challan_no = $1", [
-      challanNumber,
-    ]);
-    // Also delete any linked P-xxx drafts for ALL sales in this challan/order
-    const allSalesIds = Array.from(
-      new Set(existing.rows.map((r) => r.sales_id).filter(Boolean)),
-    );
-    const isCancelled = existing.rows.some(
-      (r) => r.is_cancelled || r.status === "Cancelled",
-    );
-    if (allSalesIds.length > 0) {
-      if (isCancelled) {
-        // If deleting a cancelled challan, delete all cancelled challans for all sales in this order (both CH- and P-)
-        await db.query(
-          "DELETE FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = TRUE",
-          [allSalesIds],
-        );
-      }
-      await db.query(
-        "DELETE FROM challans WHERE sales_id = ANY($1::uuid[]) AND challan_no LIKE 'P-%'",
-        [allSalesIds],
+    const existingRows = await db.withTransaction(async (client) => {
+      const existing = await client.query(
+        "SELECT * FROM challans WHERE challan_no = $1 ORDER BY id ASC FOR UPDATE",
+        [challanNumber],
       );
-    }
+      if (existing.rows.length === 0) {
+        const err = new Error("Challan not found");
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const hasDeliveredHistory = existing.rows.some(
+        (r) =>
+          r.status === "Delivered" ||
+          r.delivered_at != null ||
+          r.delivery_date != null,
+      );
+      if (hasDeliveredHistory) {
+        const err = new Error(
+          "Cannot delete a delivered challan or previously delivered order history; cancel the sales order instead.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const hasUncancelled = existing.rows.some(
+        (r) => !r.is_cancelled && r.status !== "Cancelled",
+      );
+      if (hasUncancelled) {
+        const err = new Error(
+          "Cancel the challan before deleting so stock is properly restored.",
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const challanIds = existing.rows.map((r) => r.id);
+      const returnLinkCheck = await client.query(
+        "SELECT 1 FROM sales_returns WHERE challan_id = ANY($1::uuid[]) LIMIT 1",
+        [challanIds],
+      );
+      let hasAllocRef = false;
+      if (await hasReturnAllocationsTable(client)) {
+        const allocRef = await client.query(
+          "SELECT 1 FROM sales_return_allocations WHERE challan_id = ANY($1::uuid[]) LIMIT 1",
+          [challanIds],
+        );
+        hasAllocRef = allocRef.rows.length > 0;
+      }
+      if (returnLinkCheck.rows.length > 0 || hasAllocRef) {
+        const err = new Error(
+          "Cannot delete challan because historical or allocated sales return records reference it.",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      // Delete only the requested cancelled draft challan group; never wipe sibling delivered/cancelled CH- history
+      await client.query("DELETE FROM challans WHERE challan_no = $1", [
+        challanNumber,
+      ]);
+
+      return existing.rows;
+    });
+
     await logAudit(req, {
       module: "challans",
       action: "DELETE",
       entityType: "challan_group",
       entityId: challanNumber,
-      entityName: `${challanNumber} - ${existing.rows[0]?.customer || ""}`.trim(),
-      summary: `Deleted challan group ${challanNumber} (${existing.rows.length} item(s))`,
-      oldData: existing.rows,
+      entityName: `${challanNumber} - ${existingRows[0]?.customer || ""}`.trim(),
+      summary: `Deleted cancelled challan group ${challanNumber} (${existingRows.length} item(s))`,
+      oldData: existingRows,
     });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
 app.delete("/api/challans/:id", async (req, res) => {
   const { id } = req.params;
+  const actor = resolveActor(req);
   try {
     let deletedChallan = null;
     await db.withTransaction(async (client) => {
+      const preChRes = await client.query(
+        "SELECT id, sales_id FROM challans WHERE id = $1",
+        [id],
+      );
+      if (preChRes.rows.length > 0 && preChRes.rows[0].sales_id) {
+        await client.query(
+          "SELECT id FROM sales WHERE id = $1 FOR UPDATE",
+          [preChRes.rows[0].sales_id],
+        );
+      }
+
       const challanRes = await client.query(
-        "SELECT * FROM challans WHERE id = $1",
+        "SELECT * FROM challans WHERE id = $1 FOR UPDATE",
         [id],
       );
 
@@ -7931,9 +11437,45 @@ app.delete("/api/challans/:id", async (req, res) => {
         const challan = challanRes.rows[0];
         deletedChallan = challan;
 
-        if (challan.status === "Delivered" && !challan.is_cancelled) {
+        if (
+          challan.status === "Delivered" ||
+          challan.delivered_at != null ||
+          challan.delivery_date != null
+        ) {
+          const err = new Error(
+            "Cannot delete a delivered challan; use order or challan cancellation instead to preserve delivery history.",
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const returnLinkCheck = await client.query(
+          "SELECT 1 FROM sales_returns WHERE challan_id = $1 LIMIT 1",
+          [id],
+        );
+        let hasAllocRef = false;
+        if (await hasReturnAllocationsTable(client)) {
+          const allocRef = await client.query(
+            "SELECT 1 FROM sales_return_allocations WHERE challan_id = $1 LIMIT 1",
+            [id],
+          );
+          hasAllocRef = allocRef.rows.length > 0;
+        }
+        if (returnLinkCheck.rows.length > 0 || hasAllocRef) {
+          const err = new Error(
+            "Cannot delete challan because linked or allocated sales return records reference it.",
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        if (!challan.is_cancelled && challan.status !== "Cancelled") {
           const stockCategory = challan.stock_category || "Available";
-          const restoreQty = Number(challan.quantity || 0);
+          const { restoreQty } = await computeChallanCancelRestoration(
+            client,
+            challan,
+          );
+
           if (restoreQty > 0) {
             await restoreStock(
               challan.product,
@@ -7941,36 +11483,27 @@ app.delete("/api/challans/:id", async (req, res) => {
               restoreQty,
               stockCategory,
               client,
+              {
+                sourceType: "challan_delete_restore",
+                sourceId: challan.sales_id || challan.id,
+                idempotencyPrefix: `challan_delete:${challan.id}`,
+                batchId: challan.batch_id || null,
+                productId: challan.product_id || null,
+                effectiveDate: getIstDateString(),
+                notes: `Deleted challan ${challan.challan_no || challan.id}`,
+                actor,
+              },
             );
           }
 
-          // Update Sale quantities and status
-          const saleRes = await client.query(
-            "SELECT * FROM sales WHERE id = $1",
-            [challan.sales_id],
-          );
-          if (saleRes.rows.length > 0) {
-            const sale = saleRes.rows[0];
-            const newDelivered = Math.max(
-              0,
-              Number(sale.delivered_qty || 0) - Number(challan.quantity),
-            );
-            const newPending =
-              Number(sale.pending_qty || 0) + Number(challan.quantity);
-            let newStatus = "Pending";
-            if (newDelivered >= Number(sale.ordered_qty)) {
-              newStatus = "Delivered";
-            } else if (newDelivered > 0) {
-              newStatus = "Partial";
-            }
-            await client.query(
-              "UPDATE sales SET delivered_qty = $1, pending_qty = $2, status = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4",
-              [newDelivered, newPending, newStatus, sale.id],
-            );
+          await client.query("DELETE FROM challans WHERE id = $1", [id]);
+
+          if (challan.sales_id) {
+            await recomputeSaleStateAfterCancel(client, challan.sales_id);
           }
+        } else {
+          await client.query("DELETE FROM challans WHERE id = $1", [id]);
         }
-
-        await client.query("DELETE FROM challans WHERE id = $1", [id]);
       }
     });
 
@@ -7989,7 +11522,7 @@ app.delete("/api/challans/:id", async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("DELETE /api/challans/:id error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -8295,7 +11828,13 @@ app.get("/api/users", async (req, res) => {
 });
 
 app.post("/api/users", async (req, res) => {
-  const { name, role, email, password } = req.body;
+  const name = req.body?.name ? String(req.body.name).trim() : "";
+  const email = req.body?.email ? String(req.body.email).trim() : "";
+  const password = req.body?.password !== undefined && req.body?.password !== null ? String(req.body.password) : "";
+  const role = req.body?.role === "Admin" || req.body?.role === "Staff" ? req.body.role : null;
+  if (!name || !email || !password || !role) {
+    return res.status(400).json({ error: "Name, email, password, and valid role (Admin/Staff) are required" });
+  }
   try {
     const result = await db.query(
       "INSERT INTO users (name, role, email, password) VALUES ($1, $2, $3, $4) RETURNING id, name, role, email",
@@ -8312,6 +11851,9 @@ app.post("/api/users", async (req, res) => {
     });
     res.json(result.rows[0]);
   } catch (err) {
+    if (err.code === "23505") {
+      return res.status(409).json({ error: `User with email "${email}" already exists` });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -8357,6 +11899,7 @@ async function allocateHoldStock(
   batchNo,
   quantityToHold,
   client = null,
+  movementContext = null,
 ) {
   const q = client || db;
   const qty = Number(quantityToHold || 0);
@@ -8366,14 +11909,14 @@ async function allocateHoldStock(
 
   if (qty <= 0 || !cleanProduct) return { heldQty: 0, batchNo: cleanBatch };
 
-  // 1. Query matching batches
-  let bQuery = `SELECT id, batch_number, available_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`;
+  // 1. Query and lock matching batches
+  let bQuery = `SELECT id, product_id, batch_number, available_qty, COALESCE(hold_qty, 0) AS hold_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))`;
   let bParams = [cleanProduct];
   if (specified) {
     bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
     bParams.push(cleanBatch);
   }
-  bQuery += " ORDER BY date ASC, id ASC";
+  bQuery += " ORDER BY date ASC, id ASC FOR UPDATE";
 
   const batchesResult = await q.query(bQuery, bParams);
 
@@ -8402,10 +11945,33 @@ async function allocateHoldStock(
     const avail = Number(b.available_qty || 0);
     if (avail > 0) {
       const canHold = Math.min(remainingToHold, avail);
+      const holdBefore = Number(b.hold_qty || 0);
+      const holdAfter = holdBefore + canHold;
       await q.query(
         "UPDATE batches SET available_qty = available_qty - $1, hold_qty = COALESCE(hold_qty, 0) + $1 WHERE id = $2",
         [canHold, b.id],
       );
+      b.hold_qty = holdAfter;
+      b.available_qty = avail - canHold;
+      if (movementContext) {
+        await recordStockMovement(q, {
+          movementType: "IN",
+          sourceType: movementContext.sourceType || "hold_allocate",
+          sourceId: movementContext.sourceId || null,
+          idempotencyKey: movementContext.idempotencyPrefix
+            ? `${movementContext.idempotencyPrefix}:${b.id}:in`
+            : null,
+          productId: b.product_id || null,
+          batchId: b.id,
+          stockCategory: "Hold",
+          quantity: canHold,
+          balanceBefore: holdBefore,
+          balanceAfter: holdAfter,
+          effectiveDate: movementContext.effectiveDate || null,
+          notes: movementContext.notes || "Allocated stock to hold",
+          actor: movementContext.actor || null,
+        });
+      }
       remainingToHold -= canHold;
       lastBatchNo = b.batch_number;
     }
@@ -8414,10 +11980,31 @@ async function allocateHoldStock(
   // If remainingToHold > 0 (insufficient stock), deduct deficit into negative available_qty on designated batch without stealing
   if (remainingToHold > 0) {
     const designatedBatch = batchesResult.rows[0];
+    const holdBefore = Number(designatedBatch.hold_qty || 0);
+    const holdAfter = holdBefore + remainingToHold;
     await q.query(
       "UPDATE batches SET available_qty = available_qty - $1, hold_qty = COALESCE(hold_qty, 0) + $1 WHERE id = $2",
       [remainingToHold, designatedBatch.id],
     );
+    if (movementContext) {
+      await recordStockMovement(q, {
+        movementType: "IN",
+        sourceType: movementContext.sourceType || "hold_allocate",
+        sourceId: movementContext.sourceId || null,
+        idempotencyKey: movementContext.idempotencyPrefix
+          ? `${movementContext.idempotencyPrefix}:${designatedBatch.id}:def`
+          : null,
+        productId: designatedBatch.product_id || null,
+        batchId: designatedBatch.id,
+        stockCategory: "Hold",
+        quantity: remainingToHold,
+        balanceBefore: holdBefore,
+        balanceAfter: holdAfter,
+        effectiveDate: movementContext.effectiveDate || null,
+        notes: movementContext.notes || "Allocated stock to hold",
+        actor: movementContext.actor || null,
+      });
+    }
     lastBatchNo = designatedBatch.batch_number;
     remainingToHold = 0;
   }
@@ -8430,6 +12017,7 @@ async function revertHoldStock(
   batchNo,
   quantityToRevert,
   client = null,
+  movementContext = null,
 ) {
   const q = client || db;
   const qty = Number(quantityToRevert || 0);
@@ -8441,13 +12029,13 @@ async function revertHoldStock(
 
   // Revert hold_qty and restore available_qty on specific lots by ID in reverse order (LIFO)
   let hQuery =
-    "SELECT id, hold_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))";
+    "SELECT id, product_id, batch_number, hold_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))";
   let hParams = [cleanProduct];
   if (specified) {
     hQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
     hParams.push(cleanBatch);
   }
-  hQuery += " AND hold_qty > 0 ORDER BY date DESC, id DESC";
+  hQuery += " AND hold_qty > 0 ORDER BY date DESC, id DESC FOR UPDATE";
 
   const heldLots = await q.query(hQuery, hParams);
   let remToRevert = qty;
@@ -8457,21 +12045,45 @@ async function revertHoldStock(
     const inLot = Number(lot.hold_qty || 0);
     const canRevert = Math.min(remToRevert, inLot);
     if (canRevert > 0) {
+      const holdAfter = Math.max(0, inLot - canRevert);
       await q.query(
         "UPDATE batches SET hold_qty = GREATEST(0, COALESCE(hold_qty, 0) - $1), available_qty = available_qty + $1 WHERE id = $2",
         [canRevert, lot.id],
       );
+      if (movementContext) {
+        await recordStockMovement(q, {
+          movementType: "OUT",
+          sourceType: movementContext.sourceType || "hold_revert",
+          sourceId: movementContext.sourceId || null,
+          idempotencyKey: movementContext.idempotencyPrefix
+            ? `${movementContext.idempotencyPrefix}:${lot.id}`
+            : null,
+          productId: lot.product_id || null,
+          batchId: lot.id,
+          stockCategory: "Hold",
+          quantity: canRevert,
+          balanceBefore: inLot,
+          balanceAfter: holdAfter,
+          effectiveDate: movementContext.effectiveDate || null,
+          notes: movementContext.notes || "Reverted hold stock",
+          actor: movementContext.actor || null,
+        });
+      }
       remToRevert -= canRevert;
     }
   }
 
-  // Fallback if hold_qty was already 0 on lot rows: restoreStock
+  // Legacy fallback if hold_qty was already 0 on lot rows: restore available_qty internally without writing an Available/Hold Daily Export addition
   if (remToRevert > 0) {
-    await restoreStock(cleanProduct, cleanBatch, remToRevert, "Available", q);
+    await restoreStock(cleanProduct, cleanBatch, remToRevert, "Available", q, {
+      ...(movementContext || {}),
+      skipMovement: true,
+    });
   }
 }
 
 app.post("/api/holds", async (req, res) => {
+  const actor = resolveActor(req);
   const {
     client_name,
     client_phone,
@@ -8495,12 +12107,21 @@ app.post("/api/holds", async (req, res) => {
       throw err;
     }
 
+    const effectiveHoldDate = hold_date || getIstDateString();
     const result = await db.withTransaction(async (client) => {
+      const preHoldId = uid();
       const alloc = await allocateHoldStock(
         product_name,
         rawBatchNo,
         qtyVal,
         client,
+        {
+          sourceType: "hold_allocate",
+          sourceId: preHoldId,
+          effectiveDate: effectiveHoldDate,
+          notes: `Hold for ${client_name || "client"}`,
+          actor,
+        },
       );
       const batchIdentity = await resolveBatchIdentity(
         product_name,
@@ -8509,9 +12130,10 @@ app.post("/api/holds", async (req, res) => {
       );
 
       const insertRes = await client.query(
-        `INSERT INTO holds (product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status) 
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Active') RETURNING *`,
+        `INSERT INTO holds (id, product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Active') RETURNING *`,
         [
+          preHoldId,
           batchIdentity.productId,
           batchIdentity.batchId,
           client_name,
@@ -8520,7 +12142,7 @@ app.post("/api/holds", async (req, res) => {
           category || "Regular",
           qtyVal,
           alloc.batchNo || null,
-          hold_date || new Date().toISOString().split("T")[0],
+          effectiveHoldDate,
           alloc.heldQty,
         ],
       );
@@ -8541,13 +12163,14 @@ app.post("/api/holds", async (req, res) => {
     res.json(result);
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("POST /api/holds error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
 app.put("/api/holds/group", async (req, res) => {
+  const actor = resolveActor(req);
   const { holdIds, clientName, clientPhone, category, holdDate, items } =
     req.body;
   try {
@@ -8574,9 +12197,9 @@ app.put("/api/holds/group", async (req, res) => {
     const normalizedItems = normalizeOrderItems(items, category || "Regular");
 
     const result = await db.withTransaction(async (client) => {
-      // 1. Fetch existing holds by IDs
+      // 1. Fetch & lock existing holds by IDs
       const holdRes = await client.query(
-        "SELECT * FROM holds WHERE id = ANY($1)",
+        "SELECT * FROM holds WHERE id = ANY($1) FOR UPDATE",
         [rawIds],
       );
 
@@ -8615,7 +12238,7 @@ app.put("/api/holds/group", async (req, res) => {
       const effectiveHoldDate =
         holdDate ||
         holdRes.rows[0].hold_date ||
-        new Date().toISOString().split("T")[0];
+        getIstDateString();
 
       // 2. Revert existing hold quantities to batches
       for (const oldHold of holdRes.rows) {
@@ -8630,6 +12253,15 @@ app.put("/api/holds/group", async (req, res) => {
             oldHold.batch_no,
             qtyToRevert,
             client,
+            {
+              sourceType: "hold_revert",
+              sourceId: oldHold.id,
+              batchId: oldHold.batch_id || null,
+              productId: oldHold.product_id || null,
+              effectiveDate: effectiveHoldDate,
+              notes: `Hold group edit revert for ${effectiveClientName}`,
+              actor,
+            },
           );
         }
       }
@@ -8641,11 +12273,19 @@ app.put("/api/holds/group", async (req, res) => {
       const createdHolds = [];
       for (const item of normalizedItems) {
         const qtyToHold = Number(item.quantity || 0);
+        const newHoldId = uid();
         const alloc = await allocateHoldStock(
           item.productName,
           item.batchNo,
           qtyToHold,
           client,
+          {
+            sourceType: "hold_allocate",
+            sourceId: newHoldId,
+            effectiveDate: effectiveHoldDate,
+            notes: `Hold group edit allocate for ${effectiveClientName}`,
+            actor,
+          },
         );
         const batchIdentity = await resolveBatchIdentity(
           item.productName,
@@ -8654,9 +12294,10 @@ app.put("/api/holds/group", async (req, res) => {
         );
 
         const insertRes = await client.query(
-          `INSERT INTO holds (product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Active') RETURNING *`,
+          `INSERT INTO holds (id, product_id, batch_id, client_name, client_phone, product_name, category, quantity, batch_no, hold_date, held_qty, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Active') RETURNING *`,
           [
+            newHoldId,
             batchIdentity.productId,
             batchIdentity.batchId,
             effectiveClientName,
@@ -8688,7 +12329,7 @@ app.put("/api/holds/group", async (req, res) => {
     res.json({ success: true, holds: result });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("PUT /api/holds/group error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -8696,12 +12337,13 @@ app.put("/api/holds/group", async (req, res) => {
 
 app.delete("/api/holds/cancel/:id", async (req, res) => {
   const { id } = req.params;
+  const actor = resolveActor(req);
   const ids = id.split(",");
   try {
     let cancelledHolds = [];
     await db.withTransaction(async (client) => {
       const holdRes = await client.query(
-        "SELECT * FROM holds WHERE id = ANY($1)",
+        "SELECT * FROM holds WHERE id = ANY($1) FOR UPDATE",
         [ids],
       );
       cancelledHolds = holdRes.rows;
@@ -8718,6 +12360,15 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
               hold.batch_no,
               qtyToRestore,
               client,
+              {
+                sourceType: "hold_revert",
+                sourceId: hold.id,
+                batchId: hold.batch_id || null,
+                productId: hold.product_id || null,
+                effectiveDate: getIstDateString(),
+                notes: `Cancelled hold for ${hold.client_name || "client"}`,
+                actor,
+              },
             );
           }
         }
@@ -8741,7 +12392,7 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("DELETE /api/holds/cancel error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -8749,6 +12400,7 @@ app.delete("/api/holds/cancel/:id", async (req, res) => {
 
 app.delete("/api/holds/:id", async (req, res) => {
   const { id } = req.params;
+  const actor = resolveActor(req);
   const ids = (id || "")
     .split(",")
     .map((s) => s.trim())
@@ -8801,7 +12453,7 @@ app.delete("/api/holds/:id", async (req, res) => {
           bQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
           bParams.push(bNo);
         }
-        bQuery += " ORDER BY date ASC, id ASC";
+        bQuery += " ORDER BY date ASC, id ASC FOR UPDATE";
 
         const batchesRes = await client.query(bQuery, bParams);
         const currentAvail = batchesRes.rows.reduce(
@@ -8873,6 +12525,9 @@ app.delete("/api/holds/:id", async (req, res) => {
       for (const details of itemsDetails) {
         const { hold, heldQty, fulfillableQty, pendingQty } = details;
         const quantityVal = Number(hold.quantity || 0);
+        const preSaleId = uid();
+        const effectiveReleaseDate =
+          hold.hold_date || getIstDateString();
 
         // Subtract hold_qty from the batches that actually have hold_qty for this product/batch
         if (heldQty > 0) {
@@ -8881,13 +12536,13 @@ app.delete("/api/holds/:id", async (req, res) => {
           const bNo = isSpecified ? String(rawBatch).trim() : null;
 
           let hQuery =
-            "SELECT id, hold_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))";
+            "SELECT id, product_id, batch_number, hold_qty FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))";
           let hParams = [hold.product_name];
           if (isSpecified) {
             hQuery += " AND LOWER(TRIM(batch_number)) = LOWER(TRIM($2))";
             hParams.push(bNo);
           }
-          hQuery += " AND hold_qty > 0 ORDER BY date ASC, id ASC";
+          hQuery += " AND hold_qty > 0 ORDER BY date ASC, id ASC FOR UPDATE";
 
           const heldLots = await client.query(hQuery, hParams);
           let remToDeduct = heldQty;
@@ -8896,10 +12551,26 @@ app.delete("/api/holds/:id", async (req, res) => {
             const inLot = Number(lot.hold_qty || 0);
             const canDeduct = Math.min(remToDeduct, inLot);
             if (canDeduct > 0) {
+              const holdAfter = Math.max(0, inLot - canDeduct);
               await client.query(
                 "UPDATE batches SET hold_qty = GREATEST(0, COALESCE(hold_qty, 0) - $1) WHERE id = $2",
                 [canDeduct, lot.id],
               );
+              await recordStockMovement(client, {
+                movementType: "OUT",
+                sourceType: "sale_create",
+                sourceId: preSaleId,
+                idempotencyKey: `hold_release:${preSaleId}:${lot.id}`,
+                productId: lot.product_id || hold.product_id || null,
+                batchId: lot.id,
+                stockCategory: "Available",
+                quantity: canDeduct,
+                balanceBefore: inLot,
+                balanceAfter: holdAfter,
+                effectiveDate: effectiveReleaseDate,
+                notes: `Released hold ${hold.id} into order ${orderNum}`,
+                actor,
+              });
               remToDeduct -= canDeduct;
             }
           }
@@ -8913,9 +12584,10 @@ app.delete("/api/holds/:id", async (req, res) => {
         // Insert into sales table sharing the same order number
         const saleInsertRes = await client.query(
           `INSERT INTO sales 
-          (product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at) 
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, 0, $11, 'Standard', $12, 'Release from stock', $13, 'Available', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
+          (id, product_id, batch_id, order_no, customer, client_phone, product, category, ordered_qty, delivered_qty, pending_qty, rate, "GST", total_price, order_date, value_category, batch_no, remarks, status, stock_category, damage_qty, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, 0, 0, $12, 'Standard', $13, 'Release from stock', $14, 'Available', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *`,
           [
+            preSaleId,
             holdIdentity.productId,
             holdIdentity.batchId,
             orderNum,
@@ -8926,7 +12598,7 @@ app.delete("/api/holds/:id", async (req, res) => {
             quantityVal,
             0,
             quantityVal,
-            hold.hold_date || new Date().toISOString().split("T")[0],
+            effectiveReleaseDate,
             hold.batch_no || null,
             "Pending",
           ],
@@ -8999,7 +12671,7 @@ app.delete("/api/holds/:id", async (req, res) => {
     res.json(result);
   } catch (err) {
     if (!err.statusCode || err.statusCode >= 500) {
-      console.error("PUT /api/orders/group error:", err);
+      console.error("DELETE /api/holds/:id error:", err);
     }
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -9044,7 +12716,7 @@ const {
 // --- Daily Export Historical Stock Ledger ---
 app.get("/api/daily-export/ledger", async (req, res) => {
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getIstDateString();
     const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : today;
     const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : today;
     const viewMode = req.query.viewMode === "product" ? "product" : "product_batch";
@@ -9067,10 +12739,11 @@ app.get("/api/daily-export/ledger", async (req, res) => {
 
 app.get("/api/daily-export/ledger/transactions", async (req, res) => {
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getIstDateString();
     const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : today;
     const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : today;
     const batchId = req.query.batchId && isValidUuid(String(req.query.batchId)) ? String(req.query.batchId) : null;
+    const batchNo = req.query.batchNo ? String(req.query.batchNo) : null;
     const productId = req.query.productId && isValidUuid(String(req.query.productId)) ? String(req.query.productId) : null;
     const productName = req.query.productName ? String(req.query.productName) : null;
     const unresolvedOnly =
@@ -9078,6 +12751,7 @@ app.get("/api/daily-export/ledger/transactions", async (req, res) => {
 
     const transactions = await getLedgerTransactions({
       batchId,
+      batchNo,
       productId,
       productName,
       unresolvedOnly,
@@ -9127,4 +12801,5 @@ module.exports = {
   allocateHoldStock,
   revertHoldStock,
   handleOrderGroupUpdate,
+  reconcilePendingChallans,
 };

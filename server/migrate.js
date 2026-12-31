@@ -866,6 +866,21 @@ async function migrate() {
     await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS consumed_sale_id UUID REFERENCES sales(id)');
     await db.query('CREATE INDEX IF NOT EXISTS idx_batch_rename_history_pending ON batch_rename_history(product_id) WHERE is_consumed = FALSE');
 
+    console.log('Step 18: Running Milestone 2 stock_movements ledger & sales.cancelled_qty schema...');
+    const { applyMilestone2Migration } = require('./migrations/milestone2_stock_movements');
+    const m2Summary = await applyMilestone2Migration();
+    console.log('Milestone 2 summary:', m2Summary);
+
+    console.log('Step 19: Running Milestone 3 sales_returns explicit linking schema...');
+    const { applyMilestone3Migration } = require('./migrations/milestone3_sales_returns_linking');
+    const m3Summary = await applyMilestone3Migration();
+    console.log('Milestone 3 summary:', m3Summary);
+
+    console.log('Step 20: Running Milestone 5 sales_returns cancellation schema...');
+    const { applyMilestone5Migration } = require('./migrations/milestone5_sales_returns_cancellation');
+    const m5Summary = await applyMilestone5Migration();
+    console.log('Milestone 5 summary:', m5Summary);
+
     console.log('✅ All migrations applied successfully!');
   } catch (err) {
     console.error('❌ Database migration failed:', err);

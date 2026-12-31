@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { Fragment, useState, useEffect, useMemo, useRef } from "react";
 import {
   getSales,
   getPurchases,
@@ -46,6 +46,7 @@ import {
   Table,
   TableBody,
   TableCell,
+  TableFooter,
   TableHead,
   TableHeader,
   TableRow,
@@ -75,15 +76,30 @@ interface LedgerTransaction {
   description: string;
   source:
     | "purchase"
+    | "opening_stock"
     | "batch"
     | "sale"
     | "sale_cancel"
     | "sales_return"
     | "challan_cancel"
-    | "delivered_challan";
+    | "delivered_challan"
+    | "adjustment";
+  batchId?: string | null;
+  batchNo?: string;
+  productId?: string | null;
+  productName?: string;
+  stockCategory?: string;
   isNil?: boolean;
   isCancelled?: boolean;
   isDeadStock?: boolean;
+}
+
+export interface MovementSummaryEntry {
+  batchId?: string | null;
+  batchNo: string;
+  stockCategory: string;
+  addQty: number;
+  subQty: number;
 }
 
 export interface LedgerItem {
@@ -91,6 +107,9 @@ export interface LedgerItem {
   batchId?: string | null;
   productName: string;
   batchNo?: string;
+  batchCount?: number;
+  batchNumbers?: string[];
+  movementSummary?: MovementSummaryEntry[];
   category: string;
   isDeadStock: boolean;
   isNil: boolean;
@@ -104,6 +123,17 @@ export interface LedgerItem {
   closingHoldAtEnd: number;
   totalAdditions: number;
   totalSubtractions: number;
+  purchasedQty?: number;
+  openingStockQty?: number;
+  salesReturnQty?: number;
+  cancelRestoredQty?: number;
+  salesQty?: number;
+  manualAddedQty?: number;
+  manualDeductedQty?: number;
+  otherAdjustmentAddQty?: number;
+  otherAdjustmentSubQty?: number;
+  currentDisplay?: number;
+  currentDamage?: number;
   netChange: number;
   expectedClosing: number;
   isMismatch: boolean;
@@ -191,9 +221,15 @@ export interface ProductStockSnapshot {
   supplier: string;
   status: string;
   purchasedQty: number;
+  openingStockQty: number;
   soldQty: number;
   salesReturnQty: number;
   cancelRestoredQty: number;
+  manualAddedQty: number;
+  manualDeductedQty: number;
+  netManualAdjustment: number;
+  otherAdjustmentAddQty: number;
+  otherAdjustmentSubQty: number;
   openingStock: number;
   availableQty: number;
   holdQty: number;
@@ -204,6 +240,7 @@ export interface ProductStockSnapshot {
   description: string;
   currentAvailableQty: number;
   currentTotalStock: number;
+  historicalCategoriesAvailable: boolean;
 }
 
 export interface ProductIndex {
@@ -322,9 +359,10 @@ export function buildProductIndex(
     arr.push(s);
   }
 
-  // 4. Index Returns
+  // 4. Index Returns (exclude cancelled returns in client-side active fallback)
   for (let i = 0; i < allSalesReturns.length; i++) {
     const r = allSalesReturns[i];
+    if (r.isCancelled || r.status === "Cancelled") continue;
     if (!r.productName) continue;
     const norm = r.productName.toLowerCase().trim();
     if (!norm) continue;
@@ -683,14 +721,21 @@ export interface BackendLedgerRow {
   totalAdditions?: number;
   totalSubtractions?: number;
   purchasedQty?: number;
+  openingStockQty?: number;
   salesReturnQty?: number;
   cancelRestoredQty?: number;
+  salesQty?: number;
+  manualAddedQty?: number;
+  manualDeductedQty?: number;
+  otherAdjustmentAddQty?: number;
+  otherAdjustmentSubQty?: number;
   closingAvailableAtEnd?: number;
   closingHoldAtEnd?: number;
   currentDisplay?: number;
   currentDamage?: number;
   closingStockAtEnd?: number;
   currentAvailable?: number;
+  historicalCategoriesAvailable?: boolean;
 }
 
 export function mapBackendLedgerToSnapshots(
@@ -732,16 +777,36 @@ export function mapBackendLedgerToSnapshots(
     const status = isInactive ? "Inactive" : "Active";
 
     const openingStock = Number(item.openingStock || 0);
+    const openingStockQty = Number(item.openingStockQty || 0);
     const salesReturnQty = Number(item.salesReturnQty || 0);
     const cancelRestoredQty = Number(item.cancelRestoredQty || 0);
+    const manualAddedQty = Number(item.manualAddedQty || 0);
+    const manualDeductedQty = Number(item.manualDeductedQty || 0);
+    const otherAdjustmentAddQty = Number(item.otherAdjustmentAddQty || 0);
+    const otherAdjustmentSubQty = Number(item.otherAdjustmentSubQty || 0);
     const purchasedQty = Number(
       item.purchasedQty ??
         Math.max(
           0,
-          Number(item.totalAdditions || 0) - salesReturnQty - cancelRestoredQty,
+          Number(item.totalAdditions || 0) -
+            openingStockQty -
+            salesReturnQty -
+            cancelRestoredQty -
+            manualAddedQty -
+            otherAdjustmentAddQty,
         ),
     );
-    const soldQty = Number(item.totalSubtractions || 0);
+    const soldQty = Number(
+      item.salesQty ??
+        Math.max(
+          0,
+          Number(item.totalSubtractions || 0) -
+            manualDeductedQty -
+            otherAdjustmentSubQty,
+        ),
+    );
+    const historicalCategoriesAvailable =
+      item.historicalCategoriesAvailable !== false;
     const availableQty = Number(
       item.closingAvailableAtEnd ?? item.closingStockAtEnd ?? 0,
     );
@@ -754,9 +819,14 @@ export function mapBackendLedgerToSnapshots(
       totalStock !== 0 ||
       openingStock !== 0 ||
       purchasedQty > 0 ||
+      openingStockQty > 0 ||
       soldQty > 0 ||
-      salesReturnQty > 0 ||
+      salesReturnQty !== 0 ||
       cancelRestoredQty > 0 ||
+      manualAddedQty > 0 ||
+      manualDeductedQty > 0 ||
+      otherAdjustmentAddQty > 0 ||
+      otherAdjustmentSubQty > 0 ||
       Number(item.currentAvailable || 0) !== 0 ||
       productBatches.length > 0;
 
@@ -767,9 +837,15 @@ export function mapBackendLedgerToSnapshots(
         supplier,
         status,
         purchasedQty,
+        openingStockQty,
         soldQty,
         salesReturnQty,
         cancelRestoredQty,
+        manualAddedQty,
+        manualDeductedQty,
+        netManualAdjustment: manualAddedQty - manualDeductedQty,
+        otherAdjustmentAddQty,
+        otherAdjustmentSubQty,
         openingStock,
         availableQty,
         holdQty,
@@ -780,6 +856,7 @@ export function mapBackendLedgerToSnapshots(
         description,
         currentAvailableQty: Number(item.currentAvailable || 0),
         currentTotalStock: Number(item.currentAvailable || 0) + holdQty,
+        historicalCategoriesAvailable,
       });
     }
   }
@@ -795,31 +872,544 @@ export function mapBackendLedgerToSnapshots(
     (acc, item) => {
       acc.opening += item.openingStock;
       acc.purchased += item.purchasedQty;
+      acc.openingStockImported += item.openingStockQty;
       acc.sold += item.soldQty;
       acc.returns += item.salesReturnQty;
       acc.cancelRestored += item.cancelRestoredQty;
-      acc.available += item.availableQty;
-      acc.hold += item.holdQty;
-      acc.display += item.displayQty;
-      acc.damage += item.damageQty;
+      acc.manualAdded += item.manualAddedQty;
+      acc.manualDeducted += item.manualDeductedQty;
+      acc.netManual += item.netManualAdjustment;
+      acc.otherAdd += item.otherAdjustmentAddQty;
+      acc.otherSub += item.otherAdjustmentSubQty;
+      if (item.historicalCategoriesAvailable) {
+        acc.available += item.availableQty;
+        acc.hold += item.holdQty;
+        acc.display += item.displayQty;
+        acc.damage += item.damageQty;
+      } else {
+        acc.hasHistoricalBucketLimit = true;
+      }
       acc.totalStock += item.totalStock;
       return acc;
     },
     {
       opening: 0,
       purchased: 0,
+      openingStockImported: 0,
       sold: 0,
       returns: 0,
       cancelRestored: 0,
+      manualAdded: 0,
+      manualDeducted: 0,
+      netManual: 0,
+      otherAdd: 0,
+      otherSub: 0,
       available: 0,
       hold: 0,
       display: 0,
       damage: 0,
       totalStock: 0,
+      hasHistoricalBucketLimit: false,
     },
   );
 
   return { products, totals };
+}
+
+export interface LedgerTotalsSummary {
+  productCount: number;
+  batchCount: number;
+  opening: number;
+  inward: number;
+  outward: number;
+  netMovement: number;
+  closing: number;
+  reconciledClosing: number;
+  available: number;
+  hold: number;
+  display: number;
+  damage: number;
+  hasLiveBuckets: boolean;
+  hasHistoricalRows: boolean;
+}
+
+export function parseSequenceTokens(
+  sequence?: string,
+): Array<{ raw: string; sign: "add" | "sub" | "neutral"; display: string }> {
+  const rawStr = (sequence || "").trim();
+  if (!rawStr || rawStr === "-") {
+    return [{ raw: "-", sign: "neutral", display: "-" }];
+  }
+  const parts = rawStr.split(/\s+/).filter(Boolean);
+  if (!parts.length) {
+    return [{ raw: "-", sign: "neutral", display: "-" }];
+  }
+  return parts.map((token) => {
+    if (token.startsWith("+")) {
+      return { raw: token, sign: "add" as const, display: token };
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      return {
+        raw: token,
+        sign: "sub" as const,
+        display: `−${token.slice(1)}`,
+      };
+    }
+    return { raw: token, sign: "neutral" as const, display: token };
+  });
+}
+
+export function formatMovementTypeLabel(
+  tx: Pick<LedgerTransaction, "source" | "type">,
+): string {
+  switch (tx.source) {
+    case "purchase":
+      return "Purchase";
+    case "opening_stock":
+      return "Opening Stock";
+    case "batch":
+      return "Initial / Manual Entry";
+    case "sale":
+      return "Sale";
+    case "sale_cancel":
+      return "Cancellation Restored";
+    case "sales_return":
+      return "Sales Return";
+    case "challan_cancel":
+      return "Challan Cancelled";
+    case "delivered_challan":
+      return "Delivered Challan";
+    case "adjustment":
+      return tx.type === "Addition" ? "Adjustment (+)" : "Adjustment (-)";
+    default:
+      return tx.type || "Movement";
+  }
+}
+
+export interface CollapsedMovementGroup {
+  batchId?: string | null;
+  batchNo: string;
+  entries: Array<{
+    label: string;
+    sign: "add" | "sub";
+    qty: number;
+    text: string;
+  }>;
+}
+
+export interface CollapsedMovementSummary {
+  groups: CollapsedMovementGroup[];
+  footerText: string;
+  hasMovements: boolean;
+}
+
+const STOCK_CATEGORY_ORDER: Record<string, number> = {
+  Available: 1,
+  Hold: 2,
+  Display: 3,
+  Damage: 4,
+};
+
+export function buildCollapsedMovementSummary(
+  item: Pick<
+    LedgerItem,
+    "batchId" | "batchNo" | "totalAdditions" | "totalSubtractions" | "movementSummary" | "transactions"
+  >,
+  viewMode: "product" | "product_batch" = "product",
+): CollapsedMovementSummary {
+  const inward = Number(item.totalAdditions || 0);
+  const outward = Number(item.totalSubtractions || 0);
+
+  const footerText =
+    inward > 0 && outward === 0
+      ? `Total Inward: +${inward}`
+      : outward > 0 && inward === 0
+        ? `Total Outward: −${outward}`
+        : inward > 0 && outward > 0
+          ? `Inward: +${inward} · Outward: −${outward}`
+          : "No movements";
+
+  let rawEntries: MovementSummaryEntry[] = [];
+  if (Array.isArray(item.movementSummary) && item.movementSummary.length > 0) {
+    rawEntries = item.movementSummary;
+  } else if (Array.isArray(item.transactions) && item.transactions.length > 0) {
+    const groupedMap = new Map<string, MovementSummaryEntry>();
+    for (const tx of item.transactions) {
+      const bNo = String(tx.batchNo || item.batchNo || "0").trim() || "0";
+      const cat = String(tx.stockCategory || "Available").trim() || "Available";
+      const k = `${bNo}:::${cat}`;
+      const existing = groupedMap.get(k) || {
+        batchId: tx.batchId ?? item.batchId ?? null,
+        batchNo: bNo,
+        stockCategory: cat,
+        addQty: 0,
+        subQty: 0,
+      };
+      if (tx.type === "Addition") {
+        existing.addQty += Number(tx.qty || 0);
+      } else {
+        existing.subQty += Number(tx.qty || 0);
+      }
+      groupedMap.set(k, existing);
+    }
+    rawEntries = Array.from(groupedMap.values());
+  }
+
+  const scopedEntries =
+    viewMode === "product_batch" && item.batchId
+      ? rawEntries.filter((e) => !e.batchId || e.batchId === item.batchId)
+      : rawEntries;
+
+  const activeEntries = scopedEntries.filter(
+    (e) => Number(e.addQty || 0) > 0 || Number(e.subQty || 0) > 0,
+  );
+
+  if (activeEntries.length === 0) {
+    if (inward === 0 && outward === 0) {
+      return { groups: [], footerText: "No movements", hasMovements: false };
+    }
+    const fallbackEntries: CollapsedMovementGroup["entries"] = [];
+    if (inward > 0) {
+      fallbackEntries.push({
+        label: "Inward",
+        sign: "add",
+        qty: inward,
+        text: `Inward +${inward}`,
+      });
+    }
+    if (outward > 0) {
+      fallbackEntries.push({
+        label: "Outward",
+        sign: "sub",
+        qty: outward,
+        text: `Outward −${outward}`,
+      });
+    }
+    return {
+      groups: [
+        {
+          batchNo: String(item.batchNo || "0"),
+          entries: fallbackEntries,
+        },
+      ],
+      footerText,
+      hasMovements: true,
+    };
+  }
+
+  const sortedEntries = [...activeEntries].sort((a, b) => {
+    const ba = String(a.batchNo || "0");
+    const bb = String(b.batchNo || "0");
+    if (ba !== bb) {
+      if (ba === "0") return -1;
+      if (bb === "0") return 1;
+    const cmp = ba.localeCompare(bb, undefined, { numeric: true, sensitivity: "base" });
+      if (cmp !== 0) return cmp;
+    }
+    const ida = String(a.batchId || "");
+    const idb = String(b.batchId || "");
+    if (ida !== idb) {
+      return ida.localeCompare(idb);
+    }
+    const ca = String(a.stockCategory || "Available");
+    const cb = String(b.stockCategory || "Available");
+    const oa = STOCK_CATEGORY_ORDER[ca] ?? 99;
+    const ob = STOCK_CATEGORY_ORDER[cb] ?? 99;
+    if (oa !== ob) return oa - ob;
+    return ca.localeCompare(cb);
+  });
+
+  const groupsMap = new Map<string, CollapsedMovementGroup>();
+  for (const e of sortedEntries) {
+    const bNo = String(e.batchNo || "0");
+    const gKey = e.batchId ? `id:${e.batchId}` : `no:${bNo}`;
+    const cat = String(e.stockCategory || "Available");
+    let grp = groupsMap.get(gKey);
+    if (!grp) {
+      grp = { batchId: e.batchId ?? null, batchNo: bNo, entries: [] };
+      groupsMap.set(gKey, grp);
+    }
+    if (Number(e.addQty || 0) > 0) {
+      grp.entries.push({
+        label: cat,
+        sign: "add",
+        qty: Number(e.addQty),
+        text: `${cat} +${Number(e.addQty)}`,
+      });
+    }
+    if (Number(e.subQty || 0) > 0) {
+      grp.entries.push({
+        label: cat,
+        sign: "sub",
+        qty: Number(e.subQty),
+        text: `${cat} −${Number(e.subQty)}`,
+      });
+    }
+  }
+
+  return {
+    groups: Array.from(groupsMap.values()),
+    footerText,
+    hasMovements: true,
+  };
+}
+
+export function formatMovementSummaryText(
+  item: Pick<
+    LedgerItem,
+    "batchId" | "batchNo" | "totalAdditions" | "totalSubtractions" | "movementSummary" | "transactions"
+  >,
+  viewMode: "product" | "product_batch" = "product",
+  options: { asciiMinus?: boolean } = {},
+): string {
+  const summary = buildCollapsedMovementSummary(item, viewMode);
+  if (!summary.hasMovements) return "No movements";
+  const parts =
+    viewMode === "product"
+      ? summary.groups.map(
+          (g) => `Batch ${g.batchNo}: ${g.entries.map((e) => e.text).join(", ")}`,
+        )
+      : summary.groups.flatMap((g) => g.entries.map((e) => e.text));
+  const raw = `${parts.join(" | ")} | ${summary.footerText}`;
+  return options.asciiMinus ? raw.replace(/\u2212/g, "-") : raw;
+}
+
+export function extractDocumentReference(description?: string): string {
+  if (!description) return "—";
+  const matches = description.match(/\b(?:ORD|CH|P)-[A-Z0-9-]+\b/gi);
+  if (!matches || matches.length === 0) return "—";
+  const unique = Array.from(new Set(matches.map((m) => m.toUpperCase())));
+  return unique.join(", ");
+}
+
+export function computeLedgerTotals(
+  rows: LedgerItem[],
+  viewMode: "product" | "product_batch" = "product",
+  productIndex?: ProductIndex,
+): LedgerTotalsSummary {
+  const uniqueProducts = new Set<string>();
+  const uniqueBatches = new Set<string>();
+  let indexBatchCount = 0;
+
+  const totals = rows.reduce(
+    (acc, item) => {
+      const prodKey = item.productId
+        ? `id:${item.productId}`
+        : `name:${(item.productName || "").toLowerCase().trim()}`;
+      const isNewProduct = !uniqueProducts.has(prodKey);
+      uniqueProducts.add(prodKey);
+
+      if (viewMode === "product_batch") {
+        const batchKey = item.batchId
+          ? `bid:${item.batchId}`
+          : `bkey:${prodKey}::${(item.batchNo || "0").toLowerCase().trim()}`;
+        uniqueBatches.add(batchKey);
+      } else if (isNewProduct) {
+        if (Number(item.batchCount || 0) > 0) {
+          indexBatchCount += Number(item.batchCount);
+        } else {
+          const normName = (item.productName || "").toLowerCase().trim();
+          const productBatches = productIndex?.batchesByProduct.get(normName) || [];
+          indexBatchCount += productBatches.length > 0 ? productBatches.length : 1;
+        }
+      }
+
+      const opening = Number(item.openingStock || 0);
+      const inward = Number(item.totalAdditions || 0);
+      const outward = Number(item.totalSubtractions || 0);
+      const netMovement = inward - outward;
+      const closing = Number(item.closingStockAtEnd ?? opening + inward - outward);
+
+      acc.opening += opening;
+      acc.inward += inward;
+      acc.outward += outward;
+      acc.netMovement += netMovement;
+      acc.closing += closing;
+
+      if (item.historicalCategoriesAvailable === false) {
+        acc.hasHistoricalRows = true;
+      } else {
+        acc.hasLiveBuckets = true;
+        acc.available += Number(item.closingAvailableAtEnd ?? 0);
+        acc.hold += Number(item.closingHoldAtEnd || 0);
+        acc.display += Number(item.currentDisplay || 0);
+        acc.damage += Number(item.currentDamage || 0);
+      }
+      return acc;
+    },
+    {
+      productCount: 0,
+      batchCount: 0,
+      opening: 0,
+      inward: 0,
+      outward: 0,
+      netMovement: 0,
+      closing: 0,
+      reconciledClosing: 0,
+      available: 0,
+      hold: 0,
+      display: 0,
+      damage: 0,
+      hasLiveBuckets: false,
+      hasHistoricalRows: false,
+    },
+  );
+  totals.productCount = uniqueProducts.size;
+  totals.batchCount =
+    viewMode === "product_batch" ? uniqueBatches.size : indexBatchCount;
+  totals.reconciledClosing = totals.opening + totals.inward - totals.outward;
+  return totals;
+}
+
+export function buildLedgerExportRows(
+  rows: LedgerItem[],
+  appliedFromDate: string,
+  appliedToDate: string,
+  viewMode: "product" | "product_batch" = "product",
+  productIndex?: ProductIndex,
+): Record<string, unknown>[] {
+  if (!rows.length) return [];
+
+  const fromLabel = formatDateDDMMYYYY(appliedFromDate);
+  const toLabel = formatDateDDMMYYYY(appliedToDate);
+  const openingKey = `Opening Stock (Before ${fromLabel})`;
+  const inwardKey = `Inward (+) (${fromLabel} to ${toLabel})`;
+  const outwardKey = `Outward (-) (${fromLabel} to ${toLabel})`;
+  const closingKey = `Closing Stock (${toLabel})`;
+
+  const mapped = rows.map((item) => {
+    const isHist = item.historicalCategoriesAvailable === false;
+    const baseObj: Record<string, unknown> = {
+      "Product Name": item.productName,
+      "Batch Number":
+        viewMode === "product" && item.batchNumbers && item.batchNumbers.length > 1
+          ? item.batchNumbers.join(" | ")
+          : item.batchNo || "0",
+      Category: item.category,
+      "Is Not next Folder": item.isNil ? "Yes" : "No",
+      "Is Dead Stock": item.isCancelled ? "Yes" : "No",
+      "Is Nil": item.isDeadStock ? "Yes" : "No",
+      Status: item.isDeadStock
+        ? "Nil"
+        : item.isCancelled
+          ? "Dead Stock"
+          : item.isNil
+            ? "Not next Folder"
+            : "Active",
+      [openingKey]: item.openingStock,
+      [inwardKey]: item.totalAdditions,
+      [outwardKey]: item.totalSubtractions,
+      "Net Movement": Number(item.totalAdditions || 0) - Number(item.totalSubtractions || 0),
+      [closingKey]: item.closingStockAtEnd,
+      "Available Qty": isHist ? "N/A (Historical)" : item.closingAvailableAtEnd,
+      "Hold Qty": isHist ? "N/A (Historical)" : item.closingHoldAtEnd || 0,
+      "Display Qty": isHist ? "N/A (Historical)" : item.currentDisplay || 0,
+      "Damaged Qty": isHist ? "N/A (Historical)" : item.currentDamage || 0,
+      "Total Stock (Available + Hold + Display + Damaged)": item.closingStockAtEnd,
+      "Current Physical Stock": item.currentAvailable,
+      "Calculation Mismatch": item.isMismatch ? "YES (MISMATCH)" : "NO",
+      "Discrepancy (Expected - Closing)": item.discrepancy,
+      "Movement Summary": formatMovementSummaryText(item, viewMode, { asciiMinus: true }),
+      "Movement Details": String(item.sequence || "").replace(/\u2212/g, "-"),
+      "Detailed History": item.details,
+    };
+    return baseObj;
+  });
+
+  const totals = computeLedgerTotals(rows, viewMode, productIndex);
+  mapped.push({
+    "Product Name": `TOTALS (${totals.productCount} products, ${totals.batchCount} batches)`,
+    "Batch Number": String(totals.batchCount),
+    Category: "All Shown",
+    "Is Not next Folder": "-",
+    "Is Dead Stock": "-",
+    "Is Nil": "-",
+    Status: "-",
+    [openingKey]: totals.opening,
+    [inwardKey]: totals.inward,
+    [outwardKey]: totals.outward,
+    "Net Movement": totals.netMovement,
+    [closingKey]: totals.closing,
+    "Available Qty": totals.hasHistoricalRows
+      ? "N/A (Historical)"
+      : totals.available,
+    "Hold Qty": totals.hasHistoricalRows ? "N/A (Historical)" : totals.hold,
+    "Display Qty": totals.hasHistoricalRows
+      ? "N/A (Historical)"
+      : totals.display,
+    "Damaged Qty": totals.hasHistoricalRows
+      ? "N/A (Historical)"
+      : totals.damage,
+    "Total Stock (Available + Hold + Display + Damaged)": totals.closing,
+    "Current Physical Stock": rows.reduce(
+      (sum, r) => sum + Number(r.currentAvailable || 0),
+      0,
+    ),
+    "Calculation Mismatch": "-",
+    "Discrepancy (Expected - Closing)": rows.reduce(
+      (sum, r) => sum + Number(r.discrepancy || 0),
+      0,
+    ),
+    "Movement Summary": "Opening + Inward - Outward = Closing",
+    "Movement Details": "Opening + Inward - Outward = Closing",
+    "Detailed History": "",
+  });
+
+  return mapped;
+}
+
+export function buildCategorySummaryCsv(
+  products: ProductStockSnapshot[],
+  totals: ReturnType<typeof mapBackendLedgerToSnapshots>["totals"],
+  opts: {
+    selectedCategory: string;
+    categoryStartDate: string;
+    categoryEndDate: string;
+    generatedOnDate?: string;
+  },
+): string {
+  const catLabel =
+    opts.selectedCategory !== "all" ? opts.selectedCategory : "All Categories";
+  const isSingleDay = opts.categoryStartDate === opts.categoryEndDate;
+  const periodLabel = isSingleDay
+    ? `${formatDateDDMMYYYY(opts.categoryStartDate)} (Closing Stock of Date)`
+    : `${formatDateDDMMYYYY(opts.categoryStartDate)} to ${formatDateDDMMYYYY(opts.categoryEndDate)}`;
+  const generatedOn = opts.generatedOnDate || getLocalDateString();
+  const isHist = Boolean(totals.hasHistoricalBucketLimit);
+  const rows: string[] = [];
+
+  rows.push(`Category Stock Summary: ${catLabel},,,,,,,,,,,,,,,`);
+  rows.push(
+    `Period: ${periodLabel},Generated On: ${formatDateDDMMYYYY(generatedOn)},Total Stock Definition: Available + Hold + Display + Damaged,,,,,,,,,,,,`,
+  );
+  rows.push(
+    `SUMMARY TOTALS: Opening Stock: ${totals.opening},Opening Stock Imported (+): ${totals.openingStockImported},Total Purchased: ${totals.purchased},Sales Returns: ${totals.returns},Cancelled Restored: ${totals.cancelRestored},Manual Increase (+): ${totals.manualAdded},Total Sold: ${totals.sold},Manual Decrease (-): ${totals.manualDeducted},Net Manual Adjustment: ${totals.netManual},Other Reverts (-): ${totals.otherSub},Available: ${isHist ? "N/A (Historical)" : totals.available},Hold: ${isHist ? "N/A (Historical)" : totals.hold},Display: ${isHist ? "N/A (Historical)" : totals.display},Damaged: ${isHist ? "N/A (Historical)" : totals.damage},Total Stock (Available + Hold + Display + Damaged): ${totals.totalStock},`,
+  );
+  rows.push(``);
+
+  rows.push(
+    `Product Name,Category,Opening Stock,Opening Stock Imported (+),Purchased Qty (Period),Sales Return Qty (Period),Cancelled Restored Qty (Period),Manual Increase (+),Sold Qty (Period),Manual Decrease (-),Other Reverts (-),Available Qty,Hold Qty,Display Qty,Damaged Qty,Total Stock (Available + Hold + Display + Damaged),Status,Supplier,Batches,Description`,
+  );
+
+  products.forEach((p) => {
+    const cleanName = p.productName.replace(/"/g, '""');
+    const cleanCat = p.category.replace(/"/g, '""');
+    const cleanSupplier = (p.supplier || "").replace(/"/g, '""');
+    const batchList = Array.from(p.batchNumbers).join("; ").replace(/"/g, '""');
+    const desc = (p.description || "").replace(/"/g, '""');
+    const pHist = !p.historicalCategoriesAvailable;
+
+    rows.push(
+      `"${cleanName}","${cleanCat}","${p.openingStock}","${p.openingStockQty}","${p.purchasedQty}","${p.salesReturnQty}","${p.cancelRestoredQty}","${p.manualAddedQty}","${p.soldQty}","${p.manualDeductedQty}","${p.otherAdjustmentSubQty}","${pHist ? "N/A (Historical)" : p.availableQty}","${pHist ? "N/A (Historical)" : p.holdQty}","${pHist ? "N/A (Historical)" : p.displayQty}","${pHist ? "N/A (Historical)" : p.damageQty}","${p.totalStock}","${p.status}","${cleanSupplier}","${batchList}","${desc}"`,
+    );
+  });
+
+  rows.push(``);
+  rows.push(
+    `"TOTALS","${catLabel}","${totals.opening}","${totals.openingStockImported}","${totals.purchased}","${totals.returns}","${totals.cancelRestored}","${totals.manualAdded}","${totals.sold}","${totals.manualDeducted}","${totals.otherSub}","${isHist ? "N/A (Historical)" : totals.available}","${isHist ? "N/A (Historical)" : totals.hold}","${isHist ? "N/A (Historical)" : totals.display}","${isHist ? "N/A (Historical)" : totals.damage}","${totals.totalStock}","","","",""`,
+  );
+
+  return rows.join("\n");
 }
 
 /**
@@ -943,7 +1533,7 @@ export function computeStockSnapshotsHelper({
       openingStock !== 0 ||
       purchasedQty > 0 ||
       soldQty > 0 ||
-      salesReturnQty > 0 ||
+      salesReturnQty !== 0 ||
       cancelRestoredQty > 0 ||
       stockSnap.currentTotalStock !== 0 ||
       productBatches.length > 0;
@@ -955,9 +1545,15 @@ export function computeStockSnapshotsHelper({
         supplier,
         status,
         purchasedQty,
+        openingStockQty: 0,
         soldQty,
         salesReturnQty,
         cancelRestoredQty,
+        manualAddedQty: 0,
+        manualDeductedQty: 0,
+        netManualAdjustment: 0,
+        otherAdjustmentAddQty: 0,
+        otherAdjustmentSubQty: 0,
         openingStock,
         availableQty: stockSnap.closingAvailableQty,
         holdQty: stockSnap.closingHoldQty,
@@ -968,6 +1564,7 @@ export function computeStockSnapshotsHelper({
         description,
         currentAvailableQty: stockSnap.currentAvailable,
         currentTotalStock: stockSnap.currentTotalStock,
+        historicalCategoriesAvailable: true,
       });
     }
   });
@@ -983,9 +1580,15 @@ export function computeStockSnapshotsHelper({
     (acc, item) => {
       acc.opening += item.openingStock;
       acc.purchased += item.purchasedQty;
+      acc.openingStockImported += item.openingStockQty;
       acc.sold += item.soldQty;
       acc.returns += item.salesReturnQty;
       acc.cancelRestored += item.cancelRestoredQty;
+      acc.manualAdded += item.manualAddedQty;
+      acc.manualDeducted += item.manualDeductedQty;
+      acc.netManual += item.netManualAdjustment;
+      acc.otherAdd += item.otherAdjustmentAddQty;
+      acc.otherSub += item.otherAdjustmentSubQty;
       acc.available += item.availableQty;
       acc.hold += item.holdQty;
       acc.display += item.displayQty;
@@ -996,14 +1599,21 @@ export function computeStockSnapshotsHelper({
     {
       opening: 0,
       purchased: 0,
+      openingStockImported: 0,
       sold: 0,
       returns: 0,
       cancelRestored: 0,
+      manualAdded: 0,
+      manualDeducted: 0,
+      netManual: 0,
+      otherAdd: 0,
+      otherSub: 0,
       available: 0,
       hold: 0,
       display: 0,
       damage: 0,
       totalStock: 0,
+      hasHistoricalBucketLimit: false,
     }
   );
 
@@ -1069,6 +1679,8 @@ export default function DailyExport() {
 
   // View mode for Date Range Stock Ledger: "product" (default) or "product_batch"
   const [ledgerViewMode, setLedgerViewMode] = useState<"product" | "product_batch">("product");
+  const [displayedLedgerViewMode, setDisplayedLedgerViewMode] = useState<"product" | "product_batch">("product");
+  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
   const [ledgerData, setLedgerData] = useState<LedgerItem[]>([]);
   const [categoryLedgerItems, setCategoryLedgerItems] = useState<BackendLedgerRow[]>([]);
   const [modalTransactions, setModalTransactions] = useState<LedgerTransaction[]>([]);
@@ -1081,22 +1693,115 @@ export default function DailyExport() {
     productName: string;
     batchNo?: string;
     unresolvedOnly?: boolean;
+    viewMode?: "product" | "product_batch";
   } | null>(null);
+
+  // Inline expandable Movement Details state per row
+  const [expandedRowKeys, setExpandedRowKeys] = useState<Set<string>>(new Set());
+  const [expandedTxByRow, setExpandedTxByRow] = useState<Record<string, LedgerTransaction[]>>({});
+  const [loadingExpandedKeys, setLoadingExpandedKeys] = useState<Set<string>>(new Set());
+  const ledgerReqSeqRef = useRef(0);
+  const categoryLedgerReqSeqRef = useRef(0);
+
+  const getLedgerRowKey = (item: LedgerItem) => {
+    if (displayedLedgerViewMode === "product_batch" || item.batchId) {
+      return item.batchId
+        ? `pb:b:${item.batchId}`
+        : item.productId
+          ? `pb:p:${item.productId}:${item.batchNo || "unresolved"}`
+          : `pb:n:${item.productName}:${item.batchNo || "unresolved"}`;
+    }
+    return item.productId ? `p:${item.productId}` : `pn:${item.productName}`;
+  };
+
+  const toggleMovementDetails = async (item: LedgerItem) => {
+    const key = getLedgerRowKey(item);
+    if (expandedRowKeys.has(key)) {
+      setExpandedRowKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+      return;
+    }
+
+    setExpandedRowKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+
+    if (expandedTxByRow[key]) return;
+
+    if (item.transactions && item.transactions.length > 0) {
+      setExpandedTxByRow((prev) => ({ ...prev, [key]: item.transactions }));
+      return;
+    }
+
+    setLoadingExpandedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    try {
+      const isBatchUnresolved = displayedLedgerViewMode === "product_batch" && !item.batchId;
+      const txs = await getDailyExportLedgerTransactions({
+        batchId: displayedLedgerViewMode === "product_batch" ? item.batchId || undefined : undefined,
+        batchNo: isBatchUnresolved ? item.batchNo : undefined,
+        productId: item.productId || undefined,
+        productName: item.productName,
+        unresolvedOnly: isBatchUnresolved,
+        startDate: appliedFromDate,
+        endDate: appliedToDate,
+      });
+      setExpandedTxByRow((prev) => ({ ...prev, [key]: txs || [] }));
+    } catch (err) {
+      console.error("Failed to expand movement details:", err);
+      setExpandedTxByRow((prev) => ({ ...prev, [key]: [] }));
+    } finally {
+      setLoadingExpandedKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
 
   const loadBackendLedger = async (
     start = appliedFromDate,
     end = appliedToDate,
     mode = ledgerViewMode,
   ) => {
+    const reqId = ++ledgerReqSeqRef.current;
+    setIsLoadingLedger(true);
     try {
       const res = await getDailyExportLedger({
         startDate: start,
         endDate: end,
         viewMode: mode,
       });
-      setLedgerData(res.items || []);
+      if (reqId === ledgerReqSeqRef.current) {
+        const resolvedMode =
+          res.viewMode === "product" || res.viewMode === "product_batch"
+            ? res.viewMode
+            : mode;
+        setLedgerData(res.items || []);
+        setDisplayedLedgerViewMode(resolvedMode);
+      }
     } catch (e) {
       console.error("Failed to load historical stock ledger", e);
+      if (reqId === ledgerReqSeqRef.current) {
+        setLedgerViewMode(displayedLedgerViewMode);
+        toast({
+          title: "Failed to Load Ledger View",
+          description: "View selector restored to match the displayed ledger data.",
+          variant: "destructive",
+        });
+      }
+    } finally {
+      if (reqId === ledgerReqSeqRef.current) {
+        setIsLoadingLedger(false);
+      }
     }
   };
 
@@ -1105,6 +1810,7 @@ export default function DailyExport() {
     end = categoryEndDate,
     category = selectedCategory,
   ) => {
+    const reqId = ++categoryLedgerReqSeqRef.current;
     try {
       const res = await getDailyExportLedger({
         startDate: start,
@@ -1112,7 +1818,9 @@ export default function DailyExport() {
         viewMode: "product",
         category,
       });
-      setCategoryLedgerItems(res.items || []);
+      if (reqId === categoryLedgerReqSeqRef.current) {
+        setCategoryLedgerItems(res.items || []);
+      }
     } catch (e) {
       console.error("Failed to load category stock ledger", e);
     }
@@ -1156,6 +1864,10 @@ export default function DailyExport() {
   }, []);
 
   useEffect(() => {
+    setExpandedRowKeys(new Set());
+    setExpandedTxByRow({});
+    setActiveLedgerItem(null);
+    setModalTransactions([]);
     loadBackendLedger(appliedFromDate, appliedToDate, ledgerViewMode);
   }, [appliedFromDate, appliedToDate, ledgerViewMode]);
 
@@ -1172,6 +1884,7 @@ export default function DailyExport() {
     setIsLoadingModalTx(true);
     getDailyExportLedgerTransactions({
       batchId: activeLedgerItem.batchId || undefined,
+      batchNo: activeLedgerItem.unresolvedOnly ? activeLedgerItem.batchNo : undefined,
       productId: activeLedgerItem.productId || undefined,
       productName: activeLedgerItem.productName,
       unresolvedOnly: activeLedgerItem.unresolvedOnly,
@@ -1255,8 +1968,7 @@ export default function DailyExport() {
           const isCancelled =
             s.status === "Cancelled" || matchingBatch?.isCancelled || false;
           const isNil =
-            !isCancelled &&
-            (s.orderedQty === 0 || matchingBatch?.isNil || false);
+            !isCancelled && Boolean(matchingBatch?.isNil);
           const isDeadStock = matchingBatch?.isDeadStock || false;
           const status = isCancelled
             ? "Dead Stock"
@@ -1355,25 +2067,30 @@ export default function DailyExport() {
           return;
         }
 
-        data = snapshots.products.map((p) => ({
-          Date: formatDateDDMMYYYY(d),
-          "Product Name": p.productName,
-          Category: p.category,
-          "Opening Stock": p.openingStock,
-          "Purchased Qty": p.purchasedQty,
-          "Sold Qty": p.soldQty,
-          "Sales Return Qty": p.salesReturnQty,
-          "Cancelled Restored Qty": p.cancelRestoredQty,
-          "Closing Available Qty": p.availableQty,
-          "Hold Qty": p.holdQty,
-          "Display Qty": p.displayQty,
-          "Damage Qty": p.damageQty,
-          "Total Closing Stock": p.totalStock,
-          Status: p.status,
-          Batches: Array.from(p.batchNumbers).join("; "),
-          Supplier: p.supplier,
-          Description: p.description || "",
-        }));
+        data = snapshots.products.map((p) => {
+          const pHist = !p.historicalCategoriesAvailable;
+          return {
+            Date: formatDateDDMMYYYY(d),
+            "Product Name": p.productName,
+            Category: p.category,
+            "Opening Stock": p.openingStock,
+            "Purchased Qty": p.purchasedQty,
+            "Sales Return Qty": p.salesReturnQty,
+            "Cancelled Restored Qty": p.cancelRestoredQty,
+            "Manual Increase (+)": p.manualAddedQty,
+            "Sold Qty": p.soldQty,
+            "Manual Decrease (-)": p.manualDeductedQty,
+            "Available Qty": pHist ? "Unavailable (Historical)" : p.availableQty,
+            "Hold Qty": pHist ? "Unavailable (Historical)" : p.holdQty,
+            "Display Qty": pHist ? "Unavailable (Historical)" : p.displayQty,
+            "Damaged Qty": pHist ? "Unavailable (Historical)" : p.damageQty,
+            "Total Stock (Available + Hold + Display + Damaged)": p.totalStock,
+            Status: p.status,
+            Batches: Array.from(p.batchNumbers).join("; "),
+            Supplier: p.supplier,
+            Description: p.description || "",
+          };
+        });
         exportCSV(data, `daily-closing-stock${catSuffix}-${d}.csv`);
         return;
       }
@@ -1442,48 +2159,12 @@ export default function DailyExport() {
     const catLabel =
       selectedCategory !== "all" ? selectedCategory : "All Categories";
     const isSingleDay = categoryStartDate === categoryEndDate;
-    const periodLabel = isSingleDay
-      ? `${formatDateDDMMYYYY(categoryStartDate)} (Closing Stock of Date)`
-      : `${formatDateDDMMYYYY(categoryStartDate)} to ${formatDateDDMMYYYY(categoryEndDate)}`;
-    const rows: string[] = [];
-
-    // Title and Meta Information
-    rows.push(`Category Stock Summary: ${catLabel},,,,,,,,,,,`);
-    rows.push(
-      `Period: ${periodLabel},Generated On: ${formatDateDDMMYYYY(getLocalDateString())},,,,,,,,,,`,
-    );
-    rows.push(
-      `SUMMARY TOTALS: Opening Stock: ${totals.opening},Total Purchased: ${totals.purchased},Total Sales Returns: ${totals.returns},Total Cancelled Restored: ${totals.cancelRestored},Total Sold: ${totals.sold},Closing Available Stock: ${totals.available},Hold Qty: ${totals.hold},Display Qty: ${totals.display},Damage Qty: ${totals.damage},Total Closing Stock: ${totals.totalStock},,,,`,
-    );
-    rows.push(``);
-
-    // CSV Headers
-    rows.push(
-      `Product Name,Category,Opening Stock,Purchased Qty (Period),Sales Return Qty (Period),Cancelled Restored Qty (Period),Sold Qty (Period),Closing Available Qty,Hold Qty,Display Qty,Damage Qty,Total Closing Stock,Status,Supplier,Batches,Description`,
-    );
-
-    // Data rows
-    products.forEach((p) => {
-      const cleanName = p.productName.replace(/"/g, '""');
-      const cleanCat = p.category.replace(/"/g, '""');
-      const cleanSupplier = (p.supplier || "").replace(/"/g, '""');
-      const batchList = Array.from(p.batchNumbers)
-        .join("; ")
-        .replace(/"/g, '""');
-      const desc = (p.description || "").replace(/"/g, '""');
-
-      rows.push(
-        `"${cleanName}","${cleanCat}","${p.openingStock}","${p.purchasedQty}","${p.salesReturnQty}","${p.cancelRestoredQty}","${p.soldQty}","${p.availableQty}","${p.holdQty}","${p.displayQty}","${p.damageQty}","${p.totalStock}","${p.status}","${cleanSupplier}","${batchList}","${desc}"`,
-      );
+    const csvContent = buildCategorySummaryCsv(products, totals, {
+      selectedCategory,
+      categoryStartDate,
+      categoryEndDate,
+      generatedOnDate: getLocalDateString(),
     });
-
-    // Summary Footer Row
-    rows.push(``);
-    rows.push(
-      `"TOTALS","${catLabel}","${totals.opening}","${totals.purchased}","${totals.returns}","${totals.cancelRestored}","${totals.sold}","${totals.available}","${totals.hold}","${totals.display}","${totals.damage}","${totals.totalStock}","","","",""`,
-    );
-
-    const csvContent = rows.join("\n");
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -1498,7 +2179,7 @@ export default function DailyExport() {
 
     toast({
       title: "Export Successful",
-      description: `Downloaded ${products.length} product records with closing stock for ${catLabel}.`,
+      description: `Downloaded ${products.length} product records with Total Stock for ${catLabel}.`,
     });
   };
 
@@ -1514,11 +2195,16 @@ export default function DailyExport() {
     }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      list = list.filter(
-        (item) =>
-          item.productName.toLowerCase().includes(q) ||
-          (item.batchNo && item.batchNo.toLowerCase().includes(q))
-      );
+      list = list.filter((item) => {
+        if (item.productName.toLowerCase().includes(q)) return true;
+        if (item.batchNumbers && item.batchNumbers.length > 0) {
+          if (item.batchNumbers.some((bn) => bn.toLowerCase().includes(q))) {
+            return true;
+          }
+          return Boolean(item.isUnresolved && item.batchNo?.toLowerCase().includes(q));
+        }
+        return Boolean(item.batchNo && item.batchNo.toLowerCase().includes(q));
+      });
     }
     if (showMismatchesOnly) {
       list = list.filter((item) => item.isMismatch);
@@ -1540,68 +2226,62 @@ export default function DailyExport() {
     return filteredLedger.slice(start, start + ledgerPageSize);
   }, [filteredLedger, ledgerPage, ledgerPageSize]);
 
-  // Find the selected product's calculated details live so modal stays synced
+  // Find the selected product's calculated details live from the displayed view mode so modal stays synced
   const selectedProductLedger = useMemo(() => {
     if (!activeLedgerItem) return null;
+    if (activeLedgerItem.viewMode && activeLedgerItem.viewMode !== displayedLedgerViewMode) {
+      return null;
+    }
     return (
       ledgerData.find((item) => {
+        if (displayedLedgerViewMode === "product") {
+          if (activeLedgerItem.productId && item.productId) {
+            return item.productId === activeLedgerItem.productId;
+          }
+          return (
+            item.productName.toLowerCase().trim() ===
+            activeLedgerItem.productName.toLowerCase().trim()
+          );
+        }
         if (activeLedgerItem.batchId && item.batchId) {
           return item.batchId === activeLedgerItem.batchId;
         }
-        if (activeLedgerItem.productId && item.productId && !activeLedgerItem.batchNo) {
-          return item.productId === activeLedgerItem.productId;
-        }
-        if (item.productName.toLowerCase().trim() !== activeLedgerItem.productName.toLowerCase().trim()) {
+        if (
+          item.productName.toLowerCase().trim() !==
+          activeLedgerItem.productName.toLowerCase().trim()
+        ) {
           return false;
         }
         if (activeLedgerItem.batchNo !== undefined) {
-          return (item.batchNo || "").toLowerCase().trim() === (activeLedgerItem.batchNo || "").toLowerCase().trim();
+          return (
+            (item.batchNo || "").toLowerCase().trim() ===
+            (activeLedgerItem.batchNo || "").toLowerCase().trim()
+          );
         }
         return true;
       }) || null
     );
-  }, [ledgerData, activeLedgerItem]);
+  }, [ledgerData, activeLedgerItem, displayedLedgerViewMode]);
+
+  const ledgerTotals = useMemo(() => {
+    return computeLedgerTotals(filteredLedger, displayedLedgerViewMode, productIndex);
+  }, [filteredLedger, displayedLedgerViewMode, productIndex]);
 
   const handleExportLedger = () => {
     if (!filteredLedger.length) {
       alert("No data available to export.");
       return;
     }
-    const formatted = filteredLedger.map((item) => {
-      const baseObj: Record<string, any> = {
-        "Product Name": item.productName,
-        "Batch Number": item.batchNo || "0",
-      };
-      baseObj["Category"] = item.category;
-      baseObj["Is Not next Folder"] = item.isNil ? "Yes" : "No";
-      baseObj["Is Dead Stock"] = item.isCancelled ? "Yes" : "No";
-      baseObj["Is Nil"] = item.isDeadStock ? "Yes" : "No";
-      baseObj["Status"] = item.isDeadStock
-        ? "Nil"
-        : item.isCancelled
-          ? "Dead Stock"
-          : item.isNil
-            ? "Not next Folder"
-            : "Active";
-      baseObj[`Opening Stock (as of ${formatDateDDMMYYYY(appliedFromDate)})`] =
-        item.openingStock;
-      baseObj["Total Additions (+)"] = item.totalAdditions;
-      baseObj["Total Subtractions (-)"] = item.totalSubtractions;
-      baseObj["Net Change"] = item.netChange;
-      baseObj[`Physical Closing Stock (as of ${formatDateDDMMYYYY(appliedToDate)})`] =
-        item.closingStockAtEnd;
-      baseObj["Closing Available Qty"] = item.closingAvailableAtEnd;
-      baseObj["Hold Qty"] = item.closingHoldAtEnd || 0;
-      baseObj["Current Physical Stock"] = item.currentAvailable;
-      baseObj["Calculation Mismatch"] = item.isMismatch ? "YES (MISMATCH)" : "NO";
-      baseObj["Discrepancy (Expected - Closing)"] = item.discrepancy;
-      baseObj["Transaction Sequence"] = item.sequence;
-      baseObj["Detailed History"] = item.details;
-      return baseObj;
-    });
+    const formatted = buildLedgerExportRows(
+      filteredLedger,
+      appliedFromDate,
+      appliedToDate,
+      displayedLedgerViewMode,
+      productIndex,
+    );
     exportCSV(
       formatted as any[],
-      `stock-ledger-${ledgerViewMode === "product_batch" ? "batches" : "totals"}-${appliedFromDate}-to-${appliedToDate}.csv`,
+      `stock-ledger-${displayedLedgerViewMode === "product_batch" ? "batches" : "totals"}-${appliedFromDate}-to-${appliedToDate}.csv`,
     );
   };
 
@@ -1927,7 +2607,7 @@ export default function DailyExport() {
           </div>
 
           {/* Live Category Summary Banner */}
-          <div className="rounded-xl border border-blue-200 bg-blue-50/30 p-4 space-y-3">
+          <div className="rounded-xl border border-blue-200 bg-blue-50/30 p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-100 pb-2.5">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-bold text-slate-700">
@@ -1944,7 +2624,7 @@ export default function DailyExport() {
                 <span className="text-xs text-slate-500 font-medium">
                   (
                   {categoryStartDate === categoryEndDate
-                    ? `${formatDateDDMMYYYY(categoryStartDate)} • Closing Stock`
+                    ? `${formatDateDDMMYYYY(categoryStartDate)} • Total Stock`
                     : `${formatDateDDMMYYYY(categoryStartDate)} to ${formatDateDDMMYYYY(categoryEndDate)}`}
                   )
                 </span>
@@ -1981,70 +2661,261 @@ export default function DailyExport() {
               </div>
             </div>
 
-            {/* Stat metrics */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2 pt-1">
-              <div className="p-2.5 rounded-lg bg-white border border-slate-200 shadow-2xs">
-                <div className="text-[11px] font-medium text-slate-600">
-                  Opening Stock
+            {categoryReportData.totals.hasHistoricalBucketLimit && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  Historical end date selected ({formatDateDDMMYYYY(categoryEndDate)}):{" "}
+                  <strong>Total Stock</strong> is reconstructed from movements, whereas historical{" "}
+                  <strong>Available / Hold / Display / Damaged</strong> bucket breakdowns cannot be reconstructed for past dates.
+                </span>
+              </div>
+            )}
+
+            {/* Grouped Metrics: Stock Position, Stock Added, Stock Deducted, Current Stock Breakdown */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+              {/* Group 1: Stock Position */}
+              <div className="p-3 rounded-lg bg-white/90 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                    Stock Position
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    Opening + Added − Deducted
+                  </span>
                 </div>
-                <div className="text-lg font-bold text-slate-900 font-mono">
-                  {categoryReportData.totals.opening.toLocaleString()}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 shadow-2xs">
+                    <div className="text-[11px] font-medium text-slate-600">
+                      Opening Stock
+                    </div>
+                    <div
+                      className={`text-lg font-bold font-mono ${categoryReportData.totals.opening < 0 ? "text-red-700" : "text-slate-900"}`}
+                    >
+                      {categoryReportData.totals.opening.toLocaleString()}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      Before {formatDateDDMMYYYY(categoryStartDate)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200 shadow-2xs">
+                    <div className="text-[11px] font-semibold text-emerald-700">
+                      Total Stock
+                    </div>
+                    <div
+                      className={`text-lg font-black font-mono ${categoryReportData.totals.totalStock < 0 ? "text-red-700" : "text-emerald-950"}`}
+                    >
+                      {categoryReportData.totals.totalStock.toLocaleString()}
+                    </div>
+                    <div className="text-[10px] text-emerald-800/80 font-medium mt-0.5">
+                      Available + Hold + Display + Damaged
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-white border border-purple-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-purple-600">
-                  Total Purchased
+
+              {/* Group 2: Stock Added */}
+              <div className="p-3 rounded-lg bg-white/90 border border-emerald-100 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
+                    Stock Added
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    {(() => {
+                      const inwardSum =
+                        categoryReportData.totals.openingStockImported +
+                        categoryReportData.totals.purchased +
+                        categoryReportData.totals.returns +
+                        categoryReportData.totals.cancelRestored +
+                        categoryReportData.totals.manualAdded +
+                        categoryReportData.totals.otherAdd;
+                      return `Inward: ${inwardSum >= 0 ? `+${inwardSum.toLocaleString()}` : inwardSum.toLocaleString()}`;
+                    })()}
+                  </span>
                 </div>
-                <div className="text-lg font-bold text-purple-900 font-mono">
-                  {categoryReportData.totals.purchased.toLocaleString()}
+                <div
+                  className={`grid grid-cols-2 gap-2 ${
+                    categoryReportData.totals.openingStockImported > 0
+                      ? "sm:grid-cols-5"
+                      : "sm:grid-cols-4"
+                  }`}
+                >
+                  {categoryReportData.totals.openingStockImported > 0 && (
+                    <div className="p-2 rounded-lg bg-white border border-sky-200 shadow-2xs">
+                      <div className="text-[11px] font-medium text-sky-700">
+                        Opening Imported (+)
+                      </div>
+                      <div className="text-base font-bold text-sky-950 font-mono">
+                        {categoryReportData.totals.openingStockImported.toLocaleString()}
+                      </div>
+                    </div>
+                  )}
+                  <div className="p-2 rounded-lg bg-white border border-purple-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-purple-700">
+                      Total Purchased
+                    </div>
+                    <div className="text-base font-bold text-purple-950 font-mono">
+                      {categoryReportData.totals.purchased.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-cyan-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-cyan-700">
+                      Sales Returns
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono ${categoryReportData.totals.returns < 0 ? "text-rose-700" : "text-cyan-950"}`}
+                    >
+                      {categoryReportData.totals.returns.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-teal-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-teal-700">
+                      Cancelled Restored
+                    </div>
+                    <div className="text-base font-bold text-teal-950 font-mono">
+                      {categoryReportData.totals.cancelRestored.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-emerald-200 shadow-2xs">
+                    <div className="text-[11px] font-medium text-emerald-700">
+                      Manual Increase (+)
+                    </div>
+                    <div className="text-base font-bold text-emerald-950 font-mono">
+                      {categoryReportData.totals.manualAdded.toLocaleString()}
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-white border border-teal-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-teal-600">
-                  Cancelled Restored
+
+              {/* Group 3: Stock Deducted */}
+              <div className="p-3 rounded-lg bg-white/90 border border-rose-100 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-rose-800">
+                    Stock Deducted
+                  </span>
+                  {(categoryReportData.totals.manualAdded > 0 ||
+                    categoryReportData.totals.manualDeducted > 0) && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                      Net Manual: +{categoryReportData.totals.manualAdded} / -
+                      {categoryReportData.totals.manualDeducted} (
+                      {categoryReportData.totals.netManual >= 0
+                        ? `+${categoryReportData.totals.netManual}`
+                        : categoryReportData.totals.netManual}
+                      )
+                    </span>
+                  )}
                 </div>
-                <div className="text-lg font-bold text-teal-900 font-mono">
-                  {categoryReportData.totals.cancelRestored.toLocaleString()}
+                <div
+                  className={`grid gap-2 ${categoryReportData.totals.otherSub > 0 ? "grid-cols-3" : "grid-cols-2"}`}
+                >
+                  <div className="p-2.5 rounded-lg bg-white border border-blue-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-blue-700">
+                      Total Sold
+                    </div>
+                    <div className="text-lg font-bold text-blue-950 font-mono">
+                      {categoryReportData.totals.sold.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-rose-200 shadow-2xs">
+                    <div className="text-[11px] font-medium text-rose-700">
+                      Manual Decrease (-)
+                    </div>
+                    <div className="text-lg font-bold text-rose-950 font-mono">
+                      {categoryReportData.totals.manualDeducted.toLocaleString()}
+                    </div>
+                  </div>
+                  {categoryReportData.totals.otherSub > 0 && (
+                    <div className="p-2.5 rounded-lg bg-white border border-slate-200 shadow-2xs">
+                      <div className="text-[11px] font-medium text-slate-600">
+                        Purchase/Return Reverts (-)
+                      </div>
+                      <div className="text-lg font-bold text-slate-900 font-mono">
+                        {categoryReportData.totals.otherSub.toLocaleString()}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-white border border-blue-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-blue-600">
-                  Total Sold
+
+              {/* Group 4: Current Stock Breakdown */}
+              <div className="p-3 rounded-lg bg-white/90 border border-indigo-100 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-indigo-800">
+                    Current Stock Breakdown
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    {categoryReportData.totals.hasHistoricalBucketLimit
+                      ? "Unavailable for historical dates"
+                      : "Available + Hold + Display + Damaged"}
+                  </span>
                 </div>
-                <div className="text-lg font-bold text-blue-900 font-mono">
-                  {categoryReportData.totals.sold.toLocaleString()}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-white border border-emerald-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-emerald-600">
-                  Closing Available
-                </div>
-                <div className="text-lg font-bold text-emerald-900 font-mono">
-                  {categoryReportData.totals.available.toLocaleString()}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-white border border-amber-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-amber-600">
-                  Total Hold
-                </div>
-                <div className="text-lg font-bold text-amber-900 font-mono">
-                  {categoryReportData.totals.hold.toLocaleString()}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-white border border-indigo-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-indigo-600">
-                  Total Display
-                </div>
-                <div className="text-lg font-bold text-indigo-900 font-mono">
-                  {categoryReportData.totals.display.toLocaleString()}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-white border border-rose-100 shadow-2xs">
-                <div className="text-[11px] font-medium text-rose-600">
-                  Total Damaged
-                </div>
-                <div className="text-lg font-bold text-rose-900 font-mono">
-                  {categoryReportData.totals.damage.toLocaleString()}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="p-2 rounded-lg bg-white border border-emerald-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-emerald-700">
+                      Available
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono ${
+                        categoryReportData.totals.hasHistoricalBucketLimit
+                          ? "text-xs text-amber-700 pt-1"
+                          : categoryReportData.totals.available < 0
+                            ? "text-red-700"
+                            : "text-emerald-950"
+                      }`}
+                    >
+                      {categoryReportData.totals.hasHistoricalBucketLimit
+                        ? "N/A (Historical)"
+                        : categoryReportData.totals.available.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-amber-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-amber-700">
+                      Total Hold
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono ${
+                        categoryReportData.totals.hasHistoricalBucketLimit
+                          ? "text-xs text-amber-700 pt-1"
+                          : "text-amber-950"
+                      }`}
+                    >
+                      {categoryReportData.totals.hasHistoricalBucketLimit
+                        ? "N/A (Historical)"
+                        : categoryReportData.totals.hold.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-indigo-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-indigo-700">
+                      Total Display
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono ${
+                        categoryReportData.totals.hasHistoricalBucketLimit
+                          ? "text-xs text-amber-700 pt-1"
+                          : "text-indigo-950"
+                      }`}
+                    >
+                      {categoryReportData.totals.hasHistoricalBucketLimit
+                        ? "N/A (Historical)"
+                        : categoryReportData.totals.display.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-white border border-rose-100 shadow-2xs">
+                    <div className="text-[11px] font-medium text-rose-700">
+                      Total Damaged
+                    </div>
+                    <div
+                      className={`text-base font-bold font-mono ${
+                        categoryReportData.totals.hasHistoricalBucketLimit
+                          ? "text-xs text-amber-700 pt-1"
+                          : "text-rose-950"
+                      }`}
+                    >
+                      {categoryReportData.totals.hasHistoricalBucketLimit
+                        ? "N/A (Historical)"
+                        : categoryReportData.totals.damage.toLocaleString()}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2077,17 +2948,26 @@ export default function DailyExport() {
                           Purchased (+)
                         </TableHead>
                         <TableHead className="text-right">
+                          Returns (+)
+                        </TableHead>
+                        <TableHead className="text-right">
                           Cancelled (+)
                         </TableHead>
+                        <TableHead className="text-right text-emerald-700">
+                          Manual (+)
+                        </TableHead>
                         <TableHead className="text-right">Sold (-)</TableHead>
+                        <TableHead className="text-right text-rose-700">
+                          Manual (-)
+                        </TableHead>
                         <TableHead className="text-right font-bold text-emerald-700">
-                          Closing Available
+                          Available
                         </TableHead>
                         <TableHead className="text-right">Hold</TableHead>
                         <TableHead className="text-right">Display</TableHead>
                         <TableHead className="text-right">Damaged</TableHead>
                         <TableHead className="text-right font-bold">
-                          Total Closing Stock
+                          Total Stock
                         </TableHead>
                       </TableRow>
                     </TableHeader>
@@ -2095,53 +2975,77 @@ export default function DailyExport() {
                       {filteredCategoryProducts.length === 0 ? (
                         <TableRow>
                           <TableCell
-                            colSpan={11}
+                            colSpan={14}
                             className="text-center text-muted-foreground py-6"
                           >
                             No products found in this category.
                           </TableCell>
                         </TableRow>
                       ) : (
-                        filteredCategoryProducts.map((p) => (
-                          <TableRow
-                            key={p.productName}
-                            className="hover:bg-slate-50/80"
-                          >
-                            <TableCell className="font-semibold text-slate-800">
-                              {p.productName}
-                            </TableCell>
-                            <TableCell className="text-muted-foreground text-[11px]">
-                              {p.category}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-slate-600">
-                              {p.openingStock}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-purple-700">
-                              {p.purchasedQty > 0 ? `+${p.purchasedQty}` : "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-teal-700">
-                              {p.cancelRestoredQty > 0 ? `+${p.cancelRestoredQty}` : "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-blue-700">
-                              {p.soldQty > 0 ? `-${p.soldQty}` : "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono font-bold text-emerald-700">
-                              {p.availableQty}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-amber-700">
-                              {p.holdQty || "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-indigo-700">
-                              {p.displayQty || "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono text-rose-700">
-                              {p.damageQty || "-"}
-                            </TableCell>
-                            <TableCell className="text-right font-mono font-bold text-slate-900">
-                              {p.totalStock}
-                            </TableCell>
-                          </TableRow>
-                        ))
+                        filteredCategoryProducts.map((p) => {
+                          const pHist = !p.historicalCategoriesAvailable;
+                          return (
+                            <TableRow
+                              key={p.productName}
+                              className="hover:bg-slate-50/80"
+                            >
+                              <TableCell className="font-semibold text-slate-800">
+                                {p.productName}
+                              </TableCell>
+                              <TableCell className="text-muted-foreground text-[11px]">
+                                {p.category}
+                              </TableCell>
+                              <TableCell
+                                className={`text-right font-mono ${p.openingStock < 0 ? "text-red-600 font-semibold" : "text-slate-600"}`}
+                              >
+                                {p.openingStock}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-purple-700">
+                                {p.purchasedQty > 0 ? `+${p.purchasedQty}` : "-"}
+                              </TableCell>
+                              <TableCell
+                                className={`text-right font-mono ${p.salesReturnQty < 0 ? "text-rose-700" : "text-cyan-700"}`}
+                              >
+                                {p.salesReturnQty > 0
+                                  ? `+${p.salesReturnQty}`
+                                  : p.salesReturnQty < 0
+                                    ? String(p.salesReturnQty)
+                                    : "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-teal-700">
+                                {p.cancelRestoredQty > 0 ? `+${p.cancelRestoredQty}` : "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-emerald-700">
+                                {p.manualAddedQty > 0 ? `+${p.manualAddedQty}` : "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-blue-700">
+                                {p.soldQty > 0 ? `-${p.soldQty}` : "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-rose-700">
+                                {p.manualDeductedQty > 0 ? `-${p.manualDeductedQty}` : "-"}
+                              </TableCell>
+                              <TableCell
+                                className={`text-right font-mono font-bold ${pHist ? "text-amber-700 text-[10px]" : p.availableQty < 0 ? "text-red-600" : "text-emerald-700"}`}
+                              >
+                                {pHist ? "N/A" : p.availableQty}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-amber-700">
+                                {pHist ? "N/A" : p.holdQty || "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-indigo-700">
+                                {pHist ? "N/A" : p.displayQty || "-"}
+                              </TableCell>
+                              <TableCell className="text-right font-mono text-rose-700">
+                                {pHist ? "N/A" : p.damageQty || "-"}
+                              </TableCell>
+                              <TableCell
+                                className={`text-right font-mono font-bold ${p.totalStock < 0 ? "text-red-700" : "text-slate-900"}`}
+                              >
+                                {p.totalStock}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })
                       )}
                     </TableBody>
                   </Table>
@@ -2213,27 +3117,36 @@ export default function DailyExport() {
               </Select>
             </div>
             {/* View Mode Toggle: Product vs Product + Batch */}
-            <div className="space-y-1.5 min-w-[200px]">
-              <Label className="font-semibold text-slate-800">Ledger View</Label>
-              <div className="flex items-center rounded-md border border-slate-200 bg-slate-100/90 p-0.5 shadow-2xs h-9">
+            <div className="space-y-1.5 w-full sm:w-auto sm:min-w-[230px]">
+              <Label id="ledger-view-label" className="font-semibold text-slate-800">
+                Ledger View
+              </Label>
+              <div
+                role="group"
+                aria-labelledby="ledger-view-label"
+                data-testid="ledger-view-selector"
+                className="grid grid-cols-2 items-center rounded-lg border border-slate-300 bg-slate-100 p-1 gap-1 shadow-xs min-h-[38px]"
+              >
                 <button
                   type="button"
+                  aria-pressed={ledgerViewMode === "product"}
                   onClick={() => setLedgerViewMode("product")}
-                  className={`flex-1 text-xs font-semibold py-1.5 px-3 rounded transition-all ${
+                  className={`text-xs py-1.5 px-3 rounded-md border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${
                     ledgerViewMode === "product"
-                      ? "bg-white text-slate-900 shadow-xs font-bold"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-primary text-primary-foreground border-primary shadow-sm font-bold"
+                      : "bg-transparent text-slate-700 border-transparent hover:bg-white/80 hover:text-slate-900 font-medium"
                   }`}
                 >
                   Product
                 </button>
                 <button
                   type="button"
+                  aria-pressed={ledgerViewMode === "product_batch"}
                   onClick={() => setLedgerViewMode("product_batch")}
-                  className={`flex-1 text-xs font-semibold py-1.5 px-3 rounded transition-all ${
+                  className={`text-xs py-1.5 px-3 rounded-md border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${
                     ledgerViewMode === "product_batch"
-                      ? "bg-white text-slate-900 shadow-xs font-bold"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-primary text-primary-foreground border-primary shadow-sm font-bold"
+                      : "bg-transparent text-slate-700 border-transparent hover:bg-white/80 hover:text-slate-900 font-medium"
                   }`}
                 >
                   Product + Batch
@@ -2285,27 +3198,70 @@ export default function DailyExport() {
             </Button>
           </div>
 
-          <div className="flex items-center justify-between text-xs text-muted-foreground px-1">
-            <span>
-              Showing Stock Ledger from:{" "}
-              <strong className="text-slate-900 font-mono">
-                {appliedFromDate}
-              </strong>{" "}
-              to{" "}
-              <strong className="text-slate-900 font-mono">
-                {appliedToDate}
-              </strong>
-            </span>
-            {(appliedFromDate !== fromDate || appliedToDate !== toDate) && (
-              <span className="text-amber-700 font-semibold animate-pulse">
-                ⚠️ Click "Filter" to apply selected dates
-              </span>
+          {/* Clear Date Range Bar & Four-Column Definitions */}
+          <div className="rounded-lg border border-slate-200 bg-slate-50/90 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-slate-700">Active Period:</span>
+                <Badge
+                  variant="outline"
+                  className="bg-white border-blue-200 text-blue-900 font-mono text-xs"
+                  data-testid="ledger-from-date-badge"
+                >
+                  From Date: {formatDateDDMMYYYY(appliedFromDate)} ({appliedFromDate})
+                </Badge>
+                <span className="text-slate-400">→</span>
+                <Badge
+                  variant="outline"
+                  className="bg-white border-blue-200 text-blue-900 font-mono text-xs"
+                  data-testid="ledger-to-date-badge"
+                >
+                  To Date: {formatDateDDMMYYYY(appliedToDate)} ({appliedToDate})
+                </Badge>
+              </div>
+              {(appliedFromDate !== fromDate || appliedToDate !== toDate) && (
+                <span className="text-xs text-amber-700 font-semibold animate-pulse">
+                  ⚠️ Click &quot;Filter&quot; to apply selected dates
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px] text-slate-600 pt-1 border-t border-slate-200/80">
+              <div>
+                <strong className="text-slate-900">Opening Stock:</strong> Balance
+                before From Date ({formatDateDDMMYYYY(appliedFromDate)}).
+              </div>
+              <div>
+                <strong className="text-emerald-800">Inward (+):</strong> All
+                qualifying additions between From Date and To Date, inclusive.
+              </div>
+              <div>
+                <strong className="text-rose-800">Outward (-):</strong> All
+                qualifying deductions between From Date and To Date, inclusive.
+              </div>
+              <div>
+                <strong className="text-blue-900">Closing Stock:</strong>{" "}
+                <span className="font-mono font-semibold">
+                  Opening + Inward - Outward
+                </span>
+              </div>
+            </div>
+
+            {ledgerTotals.hasHistoricalRows && (
+              <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>
+                  Historical To Date ({formatDateDDMMYYYY(appliedToDate)}) selected:
+                  Closing Stock totals are reconstructed accurately, while historical{" "}
+                  <strong>Available / Hold / Display / Damaged</strong> bucket breakdowns cannot be reconstructed for past dates.
+                </span>
+              </div>
             )}
           </div>
 
           {/* Interactive Preview Table */}
           <div className="border rounded-md">
-            <div className="max-h-[300px] overflow-y-auto">
+            <div className="max-h-[420px] overflow-y-auto">
               <Table>
                 <TableHeader className="bg-muted/50 sticky top-0 z-10">
                   <TableRow>
@@ -2313,26 +3269,26 @@ export default function DailyExport() {
                     <TableHead className="font-bold text-slate-800">Batch No</TableHead>
                     <TableHead>Category</TableHead>
                     <TableHead className="text-right text-slate-700">
-                      Opening ({formatDateDDMMYYYY(appliedFromDate)})
+                      Opening Stock ({formatDateDDMMYYYY(appliedFromDate)})
                     </TableHead>
                     <TableHead className="text-center font-bold">
-                      Stock Sequence
+                      Movement Details
                     </TableHead>
-                    <TableHead className="text-right text-success-700">
-                      Add (+)
+                    <TableHead className="text-right text-emerald-700 font-semibold">
+                      Inward (+)
                     </TableHead>
-                    <TableHead className="text-right text-destructive-700">
-                      Sub (-)
+                    <TableHead className="text-right text-rose-700 font-semibold">
+                      Outward (-)
                     </TableHead>
-                    <TableHead className="text-right">Net Change</TableHead>
-                    <TableHead className="text-right font-black">
-                      Physical Closing Stock ({formatDateDDMMYYYY(appliedToDate)})
+                    <TableHead className="text-right">Net Movement</TableHead>
+                    <TableHead className="text-right font-black text-blue-900">
+                      Closing Stock ({formatDateDDMMYYYY(appliedToDate)})
                     </TableHead>
                     <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {isLoading ? (
+                  {isLoading || isLoadingLedger || ledgerViewMode !== displayedLedgerViewMode ? (
                     <TableRow>
                       <TableCell
                         colSpan={10}
@@ -2353,118 +3309,468 @@ export default function DailyExport() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    paginatedLedger.map((item) => (
-                      <TableRow
-                        key={item.batchId || item.productId || `${item.productName}_${item.batchNo || "all"}`}
-                        className={`transition-colors ${
-                          item.isDeadStock
-                            ? "bg-slate-400/90 text-slate-900 hover:bg-slate-500/90 border-slate-300"
-                            : item.isCancelled
-                              ? "bg-red-200/90 text-red-950 hover:bg-red-300/90 border-red-300"
-                              : item.isNil
-                                ? "bg-blue-200/90 text-blue-950 hover:bg-blue-300/90 border-blue-300"
-                                : "hover:bg-slate-50/50"
-                        }`}
-                      >
-                        <TableCell
-                          className={`font-semibold ${item.isCancelled ? "text-red-950" : item.isNil ? "text-blue-950" : "text-slate-800"}`}
-                        >
-                          <div className="flex items-center gap-2">
-                            <span>{item.productName}</span>
-                          </div>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs font-semibold text-slate-700">
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">
-                            {item.batchNo || "0"}
-                          </span>
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">
-                          {item.category}
-                        </TableCell>
-                        <TableCell className="text-right font-medium font-mono text-slate-700">
-                          {item.openingStock}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          <span
-                            className="font-mono text-xs px-2 py-1 rounded border inline-block max-w-[150px] truncate bg-slate-100 border-slate-200 text-slate-700"
-                            title={item.sequence}
+                    paginatedLedger.map((item) => {
+                      const isHistRow = item.historicalCategoriesAvailable === false;
+                      const rowKey = getLedgerRowKey(item);
+                      const isExpanded = expandedRowKeys.has(rowKey);
+                      const isLoadingExpanded = loadingExpandedKeys.has(rowKey);
+                      const expandedTxs = expandedTxByRow[rowKey] || [];
+                      const movementSummary = buildCollapsedMovementSummary(item, displayedLedgerViewMode);
+                      const netMovement = Number(item.totalAdditions || 0) - Number(item.totalSubtractions || 0);
+                      return (
+                        <Fragment key={rowKey}>
+                          <TableRow
+                            className={`transition-colors ${
+                              item.isDeadStock
+                                ? "bg-slate-400/90 text-slate-900 hover:bg-slate-500/90 border-slate-300"
+                                : item.isCancelled
+                                  ? "bg-red-200/90 text-red-950 hover:bg-red-300/90 border-red-300"
+                                  : item.isNil
+                                    ? "bg-blue-200/90 text-blue-950 hover:bg-blue-300/90 border-blue-300"
+                                    : "hover:bg-slate-50/50"
+                            }`}
                           >
-                            {item.sequence}
-                          </span>
-                        </TableCell>
-                        <TableCell className="text-right font-medium font-mono text-green-600">
-                          +{item.totalAdditions}
-                        </TableCell>
-                        <TableCell className="text-right font-medium font-mono text-red-600">
-                          -{item.totalSubtractions}
-                        </TableCell>
-                        <TableCell
-                          className={`text-right font-bold font-mono ${item.netChange > 0 ? "text-green-600" : item.netChange < 0 ? "text-red-600" : "text-slate-600"}`}
-                        >
-                          {item.netChange > 0
-                            ? `+${item.netChange}`
-                            : item.netChange}
-                        </TableCell>
-                        <TableCell className="text-right font-mono bg-blue-50/50">
-                          <div className="font-black text-sm text-blue-700">{item.closingStockAtEnd}</div>
-                          <div className="text-[11px] font-semibold text-slate-500 whitespace-nowrap mt-0.5 flex items-center justify-end gap-1.5">
-                            <span>
-                              Available:{" "}
-                              <span
-                                className={
-                                   item.closingAvailableAtEnd < 0
-                                    ? "text-red-600 font-bold"
-                                    : "text-emerald-700 font-bold"
+                            <TableCell
+                              className={`font-semibold ${item.isCancelled ? "text-red-950" : item.isNil ? "text-blue-950" : "text-slate-800"}`}
+                            >
+                              <div className="flex items-center gap-2">
+                                <span>{item.productName}</span>
+                              </div>
+                            </TableCell>
+                            <TableCell className="font-mono text-xs font-semibold text-slate-700">
+                              {displayedLedgerViewMode === "product" &&
+                              (item.batchCount ?? (item.batchNumbers?.length || 0)) > 1 ? (
+                                <div
+                                  className="flex flex-col items-start gap-0.5"
+                                  title={item.batchNumbers?.join(", ") || item.batchNo}
+                                >
+                                  <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-900">
+                                    {item.batchNo ||
+                                      `All Batches (${item.batchCount || item.batchNumbers?.length})`}
+                                  </span>
+                                  {item.batchNumbers && item.batchNumbers.length > 0 && (
+                                    <span className="text-[10px] font-normal text-slate-500 max-w-[160px] truncate">
+                                      {item.batchNumbers.join(", ")}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border ${
+                                      item.isUnresolved
+                                        ? "bg-amber-50 border-amber-300 text-amber-900"
+                                        : "bg-slate-100 border-slate-200"
+                                    }`}
+                                  >
+                                    {item.batchNo || "0"}
+                                  </span>
+                                  {item.isUnresolved && (
+                                    <span className="text-[10px] font-bold uppercase text-amber-700">
+                                      Unresolved
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {item.category}
+                            </TableCell>
+                            <TableCell
+                              className={`text-right font-medium font-mono ${item.openingStock < 0 ? "text-red-600 font-bold" : "text-slate-700"}`}
+                            >
+                              {item.openingStock}
+                            </TableCell>
+                            <TableCell className="text-left">
+                              <button
+                                type="button"
+                                onClick={() => toggleMovementDetails(item)}
+                                aria-expanded={isExpanded}
+                                data-testid={
+                                  displayedLedgerViewMode === "product_batch"
+                                    ? `movement-details-toggle-${item.productName}--${item.batchNo || "0"}`
+                                    : `movement-details-toggle-${item.productName}`
+                                }
+                                title="Click to expand transaction details"
+                                className="w-full min-w-[205px] max-w-[300px] inline-flex items-start justify-between gap-1.5 px-2 py-1.5 rounded border bg-slate-50 hover:bg-slate-100 border-slate-200 transition-colors text-left"
+                              >
+                                <div className="flex-1 min-w-0 space-y-1 text-[11px] leading-snug">
+                                  {!movementSummary.hasMovements ? (
+                                    <span className="text-slate-500 font-medium">
+                                      No movements
+                                    </span>
+                                  ) : displayedLedgerViewMode === "product" ? (
+                                    <>
+                                      {movementSummary.groups.map((grp, grpIdx) => (
+                                        <div
+                                          key={`${rowKey}-grp-${grp.batchId || grp.batchNo}-${grpIdx}`}
+                                          className="flex flex-wrap items-center gap-x-1 gap-y-0.5"
+                                        >
+                                          <span className="font-semibold text-slate-800 whitespace-nowrap">
+                                            Batch {grp.batchNo}:
+                                          </span>
+                                          {grp.entries.map((entry, idx) => (
+                                            <Fragment key={`${rowKey}-g-${grp.batchId || grp.batchNo}-${grpIdx}-${idx}`}>
+                                              {idx > 0 && (
+                                                <span className="text-slate-400">·</span>
+                                              )}
+                                              <span
+                                                className={`font-mono font-semibold whitespace-nowrap ${
+                                                  entry.sign === "add"
+                                                    ? "text-emerald-700"
+                                                    : "text-rose-700"
+                                                }`}
+                                              >
+                                                {entry.text}
+                                              </span>
+                                            </Fragment>
+                                          ))}
+                                        </div>
+                                      ))}
+                                      <div className="pt-0.5 border-t border-slate-200/70 font-mono text-[10px] font-bold text-slate-700 whitespace-nowrap">
+                                        {movementSummary.footerText}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                        {movementSummary.groups
+                                          .flatMap((grp) => grp.entries)
+                                          .map((entry, idx) => (
+                                            <Fragment key={`${rowKey}-pb-e-${idx}`}>
+                                              {idx > 0 && (
+                                                <span className="text-slate-400">·</span>
+                                              )}
+                                              <span
+                                                className={`font-mono font-semibold whitespace-nowrap ${
+                                                  entry.sign === "add"
+                                                    ? "text-emerald-700"
+                                                    : "text-rose-700"
+                                                }`}
+                                              >
+                                                {entry.text}
+                                              </span>
+                                            </Fragment>
+                                          ))}
+                                      </div>
+                                      <div className="pt-0.5 border-t border-slate-200/70 font-mono text-[10px] font-bold text-slate-700 whitespace-nowrap">
+                                        {movementSummary.footerText}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                                {isExpanded ? (
+                                  <ChevronUp className="h-3.5 w-3.5 shrink-0 mt-0.5 text-slate-600" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 mt-0.5 text-slate-500" />
+                                )}
+                              </button>
+                            </TableCell>
+                            <TableCell className="text-right font-medium font-mono text-green-600">
+                              +{item.totalAdditions}
+                            </TableCell>
+                            <TableCell className="text-right font-medium font-mono text-red-600">
+                              −{item.totalSubtractions}
+                            </TableCell>
+                            <TableCell
+                              className={`text-right font-bold font-mono ${netMovement > 0 ? "text-green-600" : netMovement < 0 ? "text-red-600" : "text-slate-600"}`}
+                            >
+                              {netMovement > 0
+                                ? `+${netMovement}`
+                                : netMovement < 0
+                                  ? `−${Math.abs(netMovement)}`
+                                  : netMovement}
+                            </TableCell>
+                            <TableCell className="text-right font-mono bg-blue-50/50">
+                              <div
+                                className={`font-black text-sm ${item.closingStockAtEnd < 0 ? "text-red-700" : "text-blue-700"}`}
+                              >
+                                <span className="text-[10px] font-semibold uppercase text-slate-500 mr-1">
+                                  Total:
+                                </span>
+                                {item.closingStockAtEnd}
+                              </div>
+                              <div className="text-[10px] font-semibold text-slate-600 whitespace-nowrap mt-0.5 flex items-center justify-end gap-1.5 flex-wrap">
+                                {isHistRow ? (
+                                  <span className="text-amber-700 font-semibold">
+                                    N/A (Historical)
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span>
+                                      Avail:{" "}
+                                      <span
+                                        className={
+                                          item.closingAvailableAtEnd < 0
+                                            ? "text-red-600 font-bold"
+                                            : "text-emerald-700 font-bold"
+                                        }
+                                      >
+                                        {item.closingAvailableAtEnd}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      Hold:{" "}
+                                      <span className="text-amber-700 font-bold">
+                                        {item.closingHoldAtEnd || 0}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      Disp:{" "}
+                                      <span className="text-indigo-700 font-bold">
+                                        {item.currentDisplay || 0}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      Dmg:{" "}
+                                      <span className="text-rose-700 font-bold">
+                                        {item.currentDamage || 0}
+                                      </span>
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              {item.isMismatch && (
+                                <div
+                                  className="text-[10px] font-bold text-amber-700 flex items-center justify-end gap-0.5 mt-0.5"
+                                  title={`Discrepancy: Closing Stock (${item.closingStockAtEnd}) - Live Total (${item.currentAvailable + (item.closingHoldAtEnd || 0)}) = ${item.discrepancy}`}
+                                >
+                                  <AlertTriangle className="h-3 w-3 inline text-amber-600" />
+                                  <span>
+                                    Diff:{" "}
+                                    {item.discrepancy > 0
+                                      ? `+${item.discrepancy}`
+                                      : item.discrepancy}
+                                  </span>
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 text-primary hover:bg-primary/10 gap-1"
+                                onClick={() =>
+                                  setActiveLedgerItem({
+                                    productId: item.productId,
+                                    batchId:
+                                      displayedLedgerViewMode === "product_batch"
+                                        ? item.batchId
+                                        : null,
+                                    productName: item.productName,
+                                    batchNo: item.batchNo,
+                                    unresolvedOnly:
+                                      displayedLedgerViewMode === "product_batch" &&
+                                      !item.batchId,
+                                    viewMode: displayedLedgerViewMode,
+                                  })
                                 }
                               >
-                                {item.closingAvailableAtEnd}
-                              </span>
-                            </span>
-                            {Boolean(item.closingHoldAtEnd && item.closingHoldAtEnd > 0) && (
-                              <span className="text-amber-600 font-bold">
-                                (Hold: {item.closingHoldAtEnd})
-                              </span>
-                            )}
-                          </div>
-                          {item.isMismatch && (
-                            <div
-                              className="text-[10px] font-bold text-amber-700 flex items-center justify-end gap-0.5 mt-0.5"
-                              title={`Discrepancy: Expected Closing (${item.openingStock + item.netChange}) - Closing Stock (${item.closingStockAtEnd}) = ${item.discrepancy}`}
+                                <Eye className="h-4 w-4" /> View / Clean
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                          {isExpanded && (
+                            <TableRow
+                              data-testid={
+                                displayedLedgerViewMode === "product_batch"
+                                  ? `movement-details-panel-${item.productName}--${item.batchNo || "0"}`
+                                  : `movement-details-panel-${item.productName}`
+                              }
+                              className="bg-slate-50/90 hover:bg-slate-50/90"
                             >
-                              <AlertTriangle className="h-3 w-3 inline text-amber-600" />
-                              <span>
-                                Diff:{" "}
-                                {item.discrepancy > 0
-                                  ? `+${item.discrepancy}`
-                                  : item.discrepancy}
-                              </span>
-                            </div>
+                              <TableCell colSpan={10} className="p-3 bg-slate-50/90">
+                                <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+                                  <div className="px-3 py-1.5 bg-slate-100/80 border-b flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                                    <span>
+                                      Movement Details — {item.productName} (
+                                      {displayedLedgerViewMode === "product" &&
+                                      item.batchNumbers &&
+                                      item.batchNumbers.length > 1
+                                        ? `All Batches: ${item.batchNumbers.join(", ")}`
+                                        : `Batch: ${item.batchNo || "0"}`}
+                                      )
+                                    </span>
+                                    <span className="font-mono text-slate-500">
+                                      {formatDateDDMMYYYY(appliedFromDate)} to{" "}
+                                      {formatDateDDMMYYYY(appliedToDate)}
+                                    </span>
+                                  </div>
+                                  {isLoadingExpanded ? (
+                                    <div className="p-3 text-xs text-muted-foreground text-center">
+                                      Loading movement details...
+                                    </div>
+                                  ) : expandedTxs.length === 0 ? (
+                                    <div className="p-3 text-xs text-muted-foreground text-center">
+                                      No individual movements recorded in this date range.
+                                    </div>
+                                  ) : (
+                                    <Table>
+                                      <TableHeader className="bg-slate-50/60 text-[11px]">
+                                        <TableRow>
+                                          <TableHead className="h-8 py-1">Date</TableHead>
+                                          <TableHead className="h-8 py-1">Batch</TableHead>
+                                          <TableHead className="h-8 py-1">Type</TableHead>
+                                          <TableHead className="h-8 py-1">
+                                            Reference / Doc No
+                                          </TableHead>
+                                          <TableHead className="h-8 py-1">
+                                            Description
+                                          </TableHead>
+                                          <TableHead className="h-8 py-1 text-right">
+                                            Qty (+/-)
+                                          </TableHead>
+                                        </TableRow>
+                                      </TableHeader>
+                                      <TableBody className="text-xs">
+                                        {expandedTxs.map((tx) => (
+                                          <TableRow key={tx.id}>
+                                            <TableCell className="py-1.5 font-mono whitespace-nowrap">
+                                              {formatDateDDMMYYYY(tx.date)}
+                                            </TableCell>
+                                            <TableCell className="py-1.5 font-mono whitespace-nowrap">
+                                              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-800">
+                                                {tx.batchNo ||
+                                                  (displayedLedgerViewMode === "product_batch"
+                                                    ? item.batchNo || "0"
+                                                    : "N/A")}
+                                              </span>
+                                            </TableCell>
+                                            <TableCell className="py-1.5 font-medium">
+                                              <div className="flex items-center gap-1 flex-wrap">
+                                                <span>{formatMovementTypeLabel(tx)}</span>
+                                                {tx.stockCategory && (
+                                                  <span className="px-1 py-0.2 rounded text-[10px] font-mono bg-slate-100 text-slate-700 border border-slate-200">
+                                                    {tx.stockCategory}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </TableCell>
+                                            <TableCell className="py-1.5 font-mono text-slate-700">
+                                              {extractDocumentReference(tx.description)}
+                                            </TableCell>
+                                            <TableCell className="py-1.5 text-slate-600">
+                                              {tx.description || "—"}
+                                            </TableCell>
+                                            <TableCell
+                                              className={`py-1.5 text-right font-mono font-bold ${
+                                                tx.type === "Addition"
+                                                  ? "text-emerald-700"
+                                                  : "text-rose-700"
+                                              }`}
+                                            >
+                                              {tx.type === "Addition"
+                                                ? `+${tx.qty}`
+                                                : `−${tx.qty}`}
+                                            </TableCell>
+                                          </TableRow>
+                                        ))}
+                                      </TableBody>
+                                    </Table>
+                                  )}
+                                </div>
+                              </TableCell>
+                            </TableRow>
                           )}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-8 text-primary hover:bg-primary/10 gap-1"
-                            onClick={() =>
-                              setActiveLedgerItem({
-                                productId: item.productId,
-                                batchId: item.batchId,
-                                productName: item.productName,
-                                batchNo: item.batchNo,
-                                unresolvedOnly:
-                                  ledgerViewMode === "product_batch" &&
-                                  !item.batchId,
-                              })
-                            }
-                          >
-                            <Eye className="h-4 w-4" /> View / Clean
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    ))
+                        </Fragment>
+                      );
+                    })
                   )}
                 </TableBody>
+                {filteredLedger.length > 0 && (
+                  <TableFooter
+                    data-testid="ledger-totals-row"
+                    className="bg-blue-50/95 border-t-2 border-blue-400 sticky bottom-0 z-10 font-bold shadow-xs"
+                  >
+                    <TableRow className="bg-blue-50/95 hover:bg-blue-50/95">
+                      <TableCell colSpan={3} className="text-slate-900 font-bold">
+                        <div className="flex flex-col gap-0.5">
+                          <span>TOTALS (Complete Filtered Dataset)</span>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                            <span
+                              data-testid="ledger-total-products"
+                              title="Distinct products matching active filters (multi-batch products counted once)"
+                              className="px-1.5 py-0.5 rounded bg-white border border-blue-200 text-blue-900"
+                            >
+                              Products: {ledgerTotals.productCount}
+                            </span>
+                            <span
+                              data-testid="ledger-total-batches"
+                              title={
+                                ledgerViewMode === "product_batch"
+                                  ? "Batch rows matching active filters"
+                                  : "Active batches across the listed filtered products"
+                              }
+                              className="px-1.5 py-0.5 rounded bg-white border border-slate-300 text-slate-800"
+                            >
+                              Batches: {ledgerTotals.batchCount}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-normal text-slate-600">
+                            Opening + Inward - Outward = Closing Stock (Net Movement: Inward − Outward)
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell
+                        className={`text-right font-mono font-bold ${ledgerTotals.opening < 0 ? "text-red-700" : "text-slate-900"}`}
+                        data-testid="ledger-total-opening"
+                      >
+                        {ledgerTotals.opening}
+                      </TableCell>
+                      <TableCell className="text-center text-[11px] font-mono text-slate-600">
+                        Op + In − Out
+                      </TableCell>
+                      <TableCell
+                        className="text-right font-mono font-bold text-emerald-700"
+                        data-testid="ledger-total-inward"
+                      >
+                        +{ledgerTotals.inward}
+                      </TableCell>
+                      <TableCell
+                        className="text-right font-mono font-bold text-rose-700"
+                        data-testid="ledger-total-outward"
+                      >
+                        −{ledgerTotals.outward}
+                      </TableCell>
+                      <TableCell
+                        className={`text-right font-mono font-bold ${ledgerTotals.netMovement > 0 ? "text-emerald-700" : ledgerTotals.netMovement < 0 ? "text-rose-700" : "text-slate-700"}`}
+                        data-testid="ledger-total-net"
+                      >
+                        {ledgerTotals.netMovement > 0
+                          ? `+${ledgerTotals.netMovement}`
+                          : ledgerTotals.netMovement < 0
+                            ? `−${Math.abs(ledgerTotals.netMovement)}`
+                            : ledgerTotals.netMovement}
+                      </TableCell>
+                      <TableCell
+                        className="text-right font-mono bg-blue-100/90"
+                        data-testid="ledger-total-closing"
+                      >
+                        <div
+                          className={`text-sm font-black ${ledgerTotals.closing < 0 ? "text-red-700" : "text-blue-950"}`}
+                        >
+                          <span className="text-[10px] font-semibold uppercase text-slate-600 mr-1">
+                            Total:
+                          </span>
+                          {ledgerTotals.closing}
+                        </div>
+                        <div className="text-[10px] font-semibold text-slate-700 whitespace-nowrap">
+                          {ledgerTotals.hasHistoricalRows ? (
+                            <span className="text-amber-700 font-semibold">
+                              N/A (Historical)
+                            </span>
+                          ) : (
+                            <span>
+                              Avail: {ledgerTotals.available} · Hold: {ledgerTotals.hold} · Disp:{" "}
+                              {ledgerTotals.display} · Dmg: {ledgerTotals.damage}
+                            </span>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell />
+                    </TableRow>
+                  </TableFooter>
+                )}
               </Table>
             </div>
             <div className="flex flex-wrap items-center justify-between p-2.5 bg-muted/20 text-xs text-muted-foreground border-t gap-2">
@@ -2528,42 +3834,54 @@ export default function DailyExport() {
           <div className="space-y-4 py-2">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-muted/50 p-2.5 rounded border">
               <div>
-                <span className="font-bold">Total Additions:</span>{" "}
+                <span className="font-bold">Inward (+):</span>{" "}
                 <span className="font-mono text-green-600 font-bold">
                   +{selectedProductLedger?.totalAdditions}
                 </span>
               </div>
               <div>
-                <span className="font-bold">Total Subtractions:</span>{" "}
+                <span className="font-bold">Outward (-):</span>{" "}
                 <span className="font-mono text-red-600 font-bold">
                   -{selectedProductLedger?.totalSubtractions}
                 </span>
               </div>
               <div>
                 <span className="font-bold">
-                  Physical Closing Stock ({formatDateDDMMYYYY(appliedToDate)}):
+                  Total Stock / Closing ({formatDateDDMMYYYY(appliedToDate)}):
                 </span>{" "}
                 <span className="font-mono text-blue-700 font-bold">
                   {selectedProductLedger?.closingStockAtEnd}
                 </span>
                 <span className="text-[11px] text-muted-foreground block mt-0.5">
-                  Available:{" "}
-                  <span
-                    className={
-                      Number(selectedProductLedger?.closingAvailableAtEnd || 0) < 0
-                        ? "text-red-600 font-bold"
-                        : "text-emerald-700 font-bold"
-                    }
-                  >
-                    {selectedProductLedger?.closingAvailableAtEnd}
-                  </span>
-                  {Boolean(
-                    selectedProductLedger?.closingHoldAtEnd &&
-                      selectedProductLedger.closingHoldAtEnd > 0
-                  ) && (
-                    <span className="text-amber-600 font-bold ml-1.5">
-                      (Hold: {selectedProductLedger?.closingHoldAtEnd})
+                  {selectedProductLedger?.historicalCategoriesAvailable === false ? (
+                    <span className="text-amber-700 font-medium">
+                      N/A (Historical)
                     </span>
+                  ) : (
+                    <>
+                      Avail:{" "}
+                      <span
+                        className={
+                          Number(selectedProductLedger?.closingAvailableAtEnd || 0) < 0
+                            ? "text-red-600 font-bold"
+                            : "text-emerald-700 font-bold"
+                        }
+                      >
+                        {selectedProductLedger?.closingAvailableAtEnd}
+                      </span>{" "}
+                      · Hold:{" "}
+                      <span className="text-amber-700 font-bold">
+                        {selectedProductLedger?.closingHoldAtEnd || 0}
+                      </span>{" "}
+                      · Disp:{" "}
+                      <span className="text-indigo-700 font-bold">
+                        {selectedProductLedger?.currentDisplay || 0}
+                      </span>{" "}
+                      · Dmg:{" "}
+                      <span className="text-rose-700 font-bold">
+                        {selectedProductLedger?.currentDamage || 0}
+                      </span>
+                    </>
                   )}
                 </span>
               </div>
@@ -2644,6 +3962,16 @@ export default function DailyExport() {
                           </TableCell>
                           <TableCell className="text-xs leading-snug">
                             <div className="flex items-center gap-1.5 flex-wrap">
+                              {t.batchNo && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-100 text-slate-800 border border-slate-200">
+                                  Batch: {t.batchNo}
+                                </span>
+                              )}
+                              {t.stockCategory && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                  {t.stockCategory}
+                                </span>
+                              )}
                               {isCanc && (
                                 <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 text-red-800 border border-red-200">
                                   Dead Stock

@@ -50,6 +50,35 @@ const PURCHASE_CATEGORIES = [
 ];
 const defaultItem: PurchaseItem = { productName: '', category: '', quantity: 0, batchNumber: '0' };
 
+const getBatchStatusInfo = (b?: StockBatch) => {
+  if (!b) return null;
+  if (b.isCancelled) {
+    return {
+      label: 'Dead Stock',
+      badgeClass: 'text-[10px] font-bold text-white bg-red-600 px-1.5 py-0.5 rounded shadow-xs tracking-wide',
+      rowClass: 'bg-red-100/90 border-red-300 text-red-950',
+      inputClass: 'bg-red-100 border-red-400 text-red-950 focus-visible:ring-red-500 font-bold',
+    };
+  }
+  if (b.isNil) {
+    return {
+      label: 'Not next Folder',
+      badgeClass: 'text-[10px] font-bold text-white bg-blue-600 px-1.5 py-0.5 rounded shadow-xs tracking-wide',
+      rowClass: 'bg-blue-100/90 border-blue-300 text-blue-950',
+      inputClass: 'bg-blue-100 border-blue-400 text-blue-950 focus-visible:ring-blue-500 font-bold',
+    };
+  }
+  if (b.isDeadStock) {
+    return {
+      label: 'Nil',
+      badgeClass: 'text-[10px] font-bold text-white bg-slate-700 px-1.5 py-0.5 rounded shadow-xs tracking-wide',
+      rowClass: 'bg-slate-200/90 border-slate-300 text-slate-900',
+      inputClass: 'bg-slate-200 border-slate-400 text-slate-900 focus-visible:ring-slate-500 font-bold',
+    };
+  }
+  return null;
+};
+
 const parseLocalDate = (dateStr: string) => {
   if (!dateStr) return new Date();
   const [year, month, day] = dateStr.split('-').map(Number);
@@ -285,7 +314,37 @@ export default function PurchasePage() {
     getBatches().then(setAllBatches);
     getProducts().then(setAllProducts);
   }, []);
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    refresh();
+    const handleStockUpdate = () => refresh();
+    window.addEventListener("erp-stock-updated", handleStockUpdate);
+    return () => window.removeEventListener("erp-stock-updated", handleStockUpdate);
+  }, [refresh]);
+
+  const batchesByProductMap = useMemo(() => {
+    const map = new Map<string, StockBatch[]>();
+    allBatches.forEach(b => {
+      const key = (b.productName || '').trim().toLowerCase();
+      if (!key) return;
+      const arr = map.get(key) || [];
+      arr.push(b);
+      map.set(key, arr);
+    });
+    return map;
+  }, [allBatches]);
+
+  const productCategoryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    allProducts.forEach(p => {
+      const key = (p.name || '').trim().toLowerCase();
+      if (key && p.category) map.set(key, p.category);
+    });
+    allBatches.forEach(b => {
+      const key = (b.productName || '').trim().toLowerCase();
+      if (key && b.category && !map.has(key)) map.set(key, b.category);
+    });
+    return map;
+  }, [allProducts, allBatches]);
 
   const uniqueSuppliers = useMemo(() => {
     return Array.from(new Set(purchases.map(p => p.supplierName).filter(Boolean))).sort();
@@ -795,8 +854,30 @@ export default function PurchasePage() {
                     <div className="col-span-2">Batch No</div>
                     <div className="col-span-1"></div>
                   </div>
-                  {items.map((item, index) => (
-                    <div key={index} className="grid grid-cols-12 gap-4 items-start relative px-2 py-2 border-b last:border-0">
+                  {items.map((item, index) => {
+                    const normalizedName = (item.productName || '').trim().toLowerCase();
+                    const productBatches = normalizedName ? (batchesByProductMap.get(normalizedName) || []) : [];
+                    const normalizedBatch = (item.batchNumber || '').trim().toLowerCase();
+                    const selectedBatch = productBatches.length > 0
+                      ? (normalizedBatch
+                          ? productBatches.find(b => ((b.batchNumber || '0').trim().toLowerCase() || '0') === normalizedBatch)
+                          : productBatches[0])
+                      : undefined;
+                    const selectedStatusInfo = getBatchStatusInfo(selectedBatch);
+                    const displayCategory =
+                      selectedBatch?.category ||
+                      (item.category ? item.category.trim() : '') ||
+                      (normalizedName ? productCategoryMap.get(normalizedName) : undefined);
+                    const showProductInfoCard = Boolean(normalizedName && (selectedBatch || productBatches.length > 0 || productCategoryMap.has(normalizedName)));
+
+                    return (
+                    <div key={index} className={`grid grid-cols-12 gap-4 items-start relative px-2 py-2 border-b last:border-0 rounded transition-colors ${
+                      selectedStatusInfo ? (
+                        selectedBatch?.isCancelled ? 'bg-red-50/60 border-red-200' :
+                        selectedBatch?.isNil ? 'bg-blue-50/60 border-blue-200' :
+                        selectedBatch?.isDeadStock ? 'bg-slate-100/70 border-slate-300' : ''
+                      ) : ''
+                    }`}>
                       <div className="col-span-4 relative">
                         <Input 
                           ref={el => { productInputsRef.current[index] = el; }}
@@ -843,6 +924,7 @@ export default function PurchasePage() {
                           }}
                           placeholder="Product" 
                           autoComplete="off"
+                          className={selectedStatusInfo ? selectedStatusInfo.inputClass : ''}
                         />
                         {activeProductIndex === index && (
                           <div ref={productContainerRef} className="absolute z-[115] w-full mt-1 bg-popover border rounded-md shadow-lg max-h-40 overflow-y-auto">
@@ -861,6 +943,36 @@ export default function PurchasePage() {
                                   {p}
                                 </div>
                             ))}
+                          </div>
+                        )}
+                        {showProductInfoCard && (
+                          <div className={`text-[10px] mt-1.5 ml-0.5 flex flex-col gap-1 p-2 rounded-md border shadow-2xs ${
+                            selectedStatusInfo ? selectedStatusInfo.rowClass : 'text-muted-foreground bg-blue-50/50 border-blue-100/50'
+                          }`}>
+                            <div className="flex items-center justify-between w-full font-semibold gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {selectedStatusInfo && (
+                                  <span className={selectedStatusInfo.badgeClass}>
+                                    {selectedStatusInfo.label}
+                                  </span>
+                                )}
+                                {displayCategory && (
+                                  <span className="text-purple-700 font-bold bg-purple-50 px-1.5 py-0.5 rounded border border-purple-200 shrink-0">
+                                    Cat: {displayCategory}
+                                  </span>
+                                )}
+                              </div>
+                              {selectedBatch ? (
+                                <span className={`text-right font-bold ${selectedStatusInfo ? 'text-slate-900' : 'text-blue-700'}`}>
+                                  Avail: {selectedBatch.availableQty} | Disp: {selectedBatch.displayQty || 0} | Dmg: {selectedBatch.damageQty || 0}
+                                </span>
+                              ) : null}
+                            </div>
+                            {selectedBatch?.description && (
+                              <div className="text-[11px] text-slate-800 font-medium italic bg-white/90 px-2 py-0.5 rounded border border-slate-300 text-left mt-0.5">
+                                Desc: {selectedBatch.description}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1046,7 +1158,8 @@ export default function PurchasePage() {
                         </Button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 

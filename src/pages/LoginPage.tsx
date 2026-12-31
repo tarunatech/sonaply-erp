@@ -10,11 +10,26 @@ export default function LoginPage({ onLogin }: { onLogin: () => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleLogin = () => {
-    const user = login(email, password);
-    if (user) { onLogin(); }
-    else { setError("Invalid email or password"); }
+  const handleLogin = async () => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !password) {
+      setError("Please enter both email and password");
+      return;
+    }
+    setError("");
+    setIsSubmitting(true);
+    try {
+      const user = await login(cleanEmail, password);
+      if (user) {
+        onLogin();
+      } else {
+        setError("Invalid email or password");
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -28,7 +43,7 @@ export default function LoginPage({ onLogin }: { onLogin: () => void }) {
           {error && <p className="text-destructive text-sm">{error}</p>}
           <Input placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleLogin()} />
           <Input type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleLogin()} />
-          <Button className="w-full" onClick={handleLogin}><LogIn className="mr-2 h-4 w-4" />Sign In</Button>
+          <Button className="w-full" onClick={handleLogin} disabled={isSubmitting}><LogIn className="mr-2 h-4 w-4" />{isSubmitting ? "Signing In..." : "Sign In"}</Button>
         </CardContent>
       </Card>
     </div>

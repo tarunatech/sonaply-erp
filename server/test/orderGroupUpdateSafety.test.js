@@ -135,6 +135,7 @@ function createInitialDbState() {
         category: "Regular",
         ordered_qty: 10,
         delivered_qty: 0,
+        cancelled_qty: 0,
         pending_qty: 10,
         rate: 0,
         GST: 0,
@@ -158,6 +159,7 @@ function createInitialDbState() {
         category: "Regular",
         ordered_qty: 10,
         delivered_qty: 0,
+        cancelled_qty: 0,
         pending_qty: 10,
         rate: 0,
         GST: 0,
@@ -213,6 +215,7 @@ function createInitialDbState() {
     audit_logs: [],
     batch_rename_history: [],
     sales_returns: [],
+    stock_movements: [],
   };
 }
 
@@ -312,7 +315,186 @@ async function executeMockSql(sql, params = []) {
     return { rows: dbState.sales.filter((r) => r.id === params[0]).map((r) => ({ ...r })) };
   }
 
-  // Challans SELECTs
+  // Batches SELECT by id (stockService restoreStock / deductStock batchId lookup)
+  if (s.startsWith("SELECT id, product_id, quantity,") && s.includes("FROM batches WHERE id = $1")) {
+    return { rows: dbState.batches.filter((b) => b.id === params[0]).map((b) => ({ ...b })) };
+  }
+  if (s.startsWith("SELECT id, product_id, batch_number,") && s.includes("FROM batches WHERE id = $1")) {
+    return { rows: dbState.batches.filter((b) => b.id === params[0]).map((b) => ({ ...b })) };
+  }
+  // Batches SELECT by product_id / batch_number (stockService restoreStock fallback)
+  if (s.startsWith("SELECT id, product_id, quantity,") && s.includes("FROM batches WHERE product_id = $1")) {
+    const prodId = params[0];
+    return { rows: dbState.batches.filter((b) => b.product_id === prodId).map((b) => ({ ...b })) };
+  }
+  if (s.startsWith("SELECT id, product_id, batch_number FROM batches WHERE product_id = $1")) {
+    const prodId = params[0];
+    const bNum = params[1];
+    return {
+      rows: dbState.batches
+        .filter((b) => b.product_id === prodId && normBatch(b.batch_number) === normBatch(bNum))
+        .map((b) => ({ id: b.id, product_id: b.product_id, batch_number: b.batch_number })),
+    };
+  }
+  // Batch rename history fallback (restoreStock exact query prefix)
+  if (s.startsWith("SELECT b.id, b.product_id, b.quantity,") && s.includes("FROM batch_rename_history brh")) {
+    const prodName = params[0];
+    const oldBatch = params[1];
+    const match = dbState.batch_rename_history.find(
+      (h) => norm(h.old_batch_number) === norm(oldBatch),
+    );
+    if (!match) return { rows: [] };
+    const b = dbState.batches.find((x) => x.id === match.batch_id && norm(x.product_name) === norm(prodName));
+    return { rows: b ? [{ ...b }] : [] };
+  }
+
+  // Stock movements INSERT & idempotency lookup
+  if (s.startsWith("SELECT 1 FROM stock_movements WHERE batch_id = $1")) {
+    const hit = dbState.stock_movements.some((m) => m.batch_id === params[0]);
+    return { rows: hit ? [{ 1: 1 }] : [] };
+  }
+  if (s.startsWith("SELECT 1 FROM stock_movements WHERE idempotency_key")) {
+    const pat = String(params[0] || "");
+    const prefix = pat.endsWith("%") ? pat.slice(0, -1) : null;
+    const hit = dbState.stock_movements.some((m) =>
+      prefix !== null
+        ? m.idempotency_key && m.idempotency_key.startsWith(prefix)
+        : m.idempotency_key === pat,
+    );
+    return { rows: hit ? [{ 1: 1 }] : [] };
+  }
+  if (s.startsWith("INSERT INTO stock_movements")) {
+    const mv = {
+      id: nextUuid("80000000"),
+      movement_type: params[0],
+      direction: params[0],
+      source_type: String(params[1] || "manual_adjustment"),
+      source_id: params[2] || null,
+      idempotency_key: params[3] || null,
+      product_id: params[4] || null,
+      batch_id: params[5] || null,
+      stock_category: params[6] || "Available",
+      quantity: Number(params[7] || 0),
+      balance_before: Number(params[8] || 0),
+      balance_after: Number(params[9] || 0),
+      effective_date: params[10] || new Date().toISOString().slice(0, 10),
+      notes: params[11] || null,
+      actor_id: params[12] || null,
+      actor_name: params[13] || null,
+      created_at: new Date().toISOString(),
+    };
+    if (mv.idempotency_key && dbState.stock_movements.some((m) => m.idempotency_key === mv.idempotency_key)) {
+      return { rows: [], rowCount: 0 };
+    }
+    dbState.stock_movements.push(mv);
+    return { rows: [mv], rowCount: 1 };
+  }
+
+  // Sales & challans cancellation helpers
+  if (s.startsWith("SELECT id, order_date FROM sales WHERE id = ANY($1::uuid[])")) {
+    const ids = new Set(params[0]);
+    return {
+      rows: dbState.sales.filter((r) => ids.has(r.id)).map((r) => ({ id: r.id, order_date: r.order_date })),
+    };
+  }
+  if (s.startsWith("SELECT * FROM sales WHERE (order_no = $1 OR id::text = $1)")) {
+    return {
+      rows: dbState.sales.filter((r) => r.order_no === params[0] || String(r.id) === String(params[0])).map((r) => ({ ...r })),
+    };
+  }
+  if (s.startsWith("SELECT quantity, status, is_cancelled FROM challans WHERE sales_id = $1")) {
+    return {
+      rows: dbState.challans
+        .filter((c) => c.sales_id === params[0])
+        .map((c) => ({ quantity: c.quantity, status: c.status, is_cancelled: c.is_cancelled })),
+    };
+  }
+  if (s.startsWith("SELECT id, challan_no, quantity FROM challans WHERE sales_id = $1")) {
+    const exclude = new Set(params[1] || []);
+    return {
+      rows: dbState.challans
+        .filter(
+          (c) =>
+            c.sales_id === params[0] &&
+            !exclude.has(c.id) &&
+            !c.is_cancelled &&
+            c.status !== "Delivered" &&
+            (c.challan_no.startsWith("CH") || c.status === "Confirmed"),
+        )
+        .map((c) => ({ id: c.id, challan_no: c.challan_no, quantity: c.quantity })),
+    };
+  }
+  if (s.startsWith("SELECT COALESCE(SUM(quantity), 0) AS total_returns FROM sales_returns")) {
+    const sum = dbState.sales_returns
+      .filter(
+        (r) =>
+          norm(r.client_name) === norm(params[0]) &&
+          norm(r.product_name) === norm(params[1]) &&
+          normBatch(r.batch_no) === normBatch(params[2]),
+      )
+      .reduce((a, r) => a + Number(r.quantity || 0), 0);
+    return { rows: [{ total_returns: sum }] };
+  }
+  if (s.startsWith("SELECT COALESCE(SUM(quantity - COALESCE(restored_qty, quantity)), 0) AS total_applied FROM challans")) {
+    const sum = dbState.challans
+      .filter(
+        (c) =>
+          norm(c.customer) === norm(params[0]) &&
+          norm(c.product) === norm(params[1]) &&
+          normBatch(c.batch_no) === normBatch(params[2]) &&
+          c.is_cancelled,
+      )
+      .reduce((a, c) => a + (Number(c.quantity || 0) - Number(c.restored_qty ?? c.quantity)), 0);
+    return { rows: [{ total_applied: sum }] };
+  }
+  if (s.startsWith("SELECT * FROM challans WHERE sales_id = $1 AND is_cancelled = FALSE AND challan_no LIKE 'P-%'")) {
+    const targetP = params.length >= 2 ? params[1] : null;
+    if (s.includes("AND FALSE")) return { rows: [] };
+    return {
+      rows: dbState.challans
+        .filter(
+          (c) =>
+            c.sales_id === params[0] &&
+            !c.is_cancelled &&
+            (s.includes("status = 'Pending'") ? c.status === "Pending" : c.status !== "Delivered") &&
+            c.challan_no.startsWith("P-") &&
+            (targetP === null || c.challan_no === targetP),
+        )
+        .map((c) => ({ ...c })),
+    };
+  }
+  if (s.startsWith("UPDATE challans SET is_cancelled = TRUE, status = 'Cancelled', restored_qty = $1")) {
+    const ch = dbState.challans.find((c) => c.id === params[1]);
+    if (ch) {
+      ch.is_cancelled = true;
+      ch.status = "Cancelled";
+      ch.restored_qty = Number(params[0]);
+      ch.cancelled_at = new Date().toISOString();
+    }
+    return { rows: [], rowCount: ch ? 1 : 0 };
+  }
+  if (s.startsWith("UPDATE sales SET delivered_qty = $1, cancelled_qty = $2, pending_qty = $3, status = $4")) {
+    const sale = dbState.sales.find((r) => r.id === params[4]);
+    if (sale) {
+      sale.delivered_qty = Number(params[0]);
+      sale.cancelled_qty = Number(params[1]);
+      sale.pending_qty = Number(params[2]);
+      sale.status = params[3];
+      sale.updated_at = new Date().toISOString();
+    }
+    return { rows: [], rowCount: sale ? 1 : 0 };
+  }
+  if (s.startsWith("DELETE FROM challans WHERE challan_no = $1")) {
+    dbState.challans = dbState.challans.filter((c) => c.challan_no !== params[0]);
+    return { rows: [], rowCount: 1 };
+  }
+  if (s.startsWith("DELETE FROM challans WHERE sales_id = ANY($1::uuid[]) AND (is_cancelled = TRUE OR status = 'Cancelled')")) {
+    const ids = new Set(params[0]);
+    dbState.challans = dbState.challans.filter((c) => !(ids.has(c.sales_id) && (c.is_cancelled || c.status === "Cancelled")));
+    return { rows: [], rowCount: 1 };
+  }
+
+  // Challans SELECTs (generic fallback above existing block)
   if (s.startsWith("SELECT * FROM challans WHERE sales_id = ANY($1::uuid[]) AND is_cancelled = FALSE")) {
     const ids = new Set(params[0]);
     return { rows: dbState.challans.filter((c) => ids.has(c.sales_id) && !c.is_cancelled).map((c) => ({ ...c })) };
@@ -320,10 +502,16 @@ async function executeMockSql(sql, params = []) {
   if (s.startsWith("SELECT * FROM challans WHERE challan_no = $1")) {
     return { rows: dbState.challans.filter((c) => c.challan_no === params[0]).map((c) => ({ ...c })) };
   }
+  if (s.startsWith("SELECT id, sales_id FROM challans WHERE challan_no = $1")) {
+    return { rows: dbState.challans.filter((c) => c.challan_no === params[0]).map((c) => ({ id: c.id, sales_id: c.sales_id })) };
+  }
+  if (s.startsWith("SELECT id, sales_id FROM challans WHERE id = $1")) {
+    return { rows: dbState.challans.filter((c) => c.id === params[0]).map((c) => ({ id: c.id, sales_id: c.sales_id })) };
+  }
   if (s.startsWith("SELECT * FROM challans WHERE LOWER(TRIM(challan_no)) = LOWER(TRIM($1)) AND is_cancelled = FALSE")) {
     return { rows: dbState.challans.filter((c) => norm(c.challan_no) === norm(params[0]) && !c.is_cancelled).map((c) => ({ ...c })) };
   }
-  if (s.startsWith("SELECT DISTINCT sales_id FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE")) {
+  if (s.startsWith("SELECT sales_id FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE") || s.startsWith("SELECT DISTINCT sales_id FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE")) {
     const seen = new Set();
     const rows = [];
     for (const c of dbState.challans) {
@@ -410,7 +598,7 @@ async function executeMockSql(sql, params = []) {
         .map((b) => ({ id: b.id, product_id: b.product_id, batch_number: b.batch_number })),
     };
   }
-  if (s.startsWith("SELECT id, batch_number,") && s.includes("FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))")) {
+  if (s.startsWith("SELECT id, product_id, batch_number,") && s.includes("FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))") && !s.includes("> 0")) {
     const prodName = params[0];
     const bNo = params.length > 1 ? params[1] : null;
     const rows = dbState.batches
@@ -418,7 +606,7 @@ async function executeMockSql(sql, params = []) {
       .map((b) => ({ ...b }));
     return { rows };
   }
-  if (s.startsWith("SELECT id, quantity,") && s.includes("FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))")) {
+  if ((s.startsWith("SELECT id, quantity,") || s.startsWith("SELECT id, product_id, quantity,")) && s.includes("FROM batches WHERE LOWER(TRIM(product_name)) = LOWER(TRIM($1))")) {
     const prodName = params[0];
     const bNo = params[1];
     return {
@@ -482,53 +670,87 @@ async function executeMockSql(sql, params = []) {
   }
   if (s.startsWith("INSERT INTO sales")) {
     const isDelSwap = s.includes("'Delivered'");
-    const row = {
-      id: nextUuid("30000000"),
-      order_no: params[0],
-      customer: params[1],
-      client_phone: params[2],
-      product: params[3],
-      category: params[4],
-      ordered_qty: Number(params[5]),
-      delivered_qty: isDelSwap ? Number(params[5]) : 0,
-      pending_qty: isDelSwap ? 0 : Number(params[6]),
-      rate: Number(params[isDelSwap ? 6 : 7] || 0),
-      GST: isDelSwap ? 0 : Number(params[8] || 0),
-      total_price: Number(params[isDelSwap ? 7 : 9] || 0),
-      order_date: params[isDelSwap ? 8 : 10],
-      batch_no: params[isDelSwap ? 9 : 11],
-      remarks: params[isDelSwap ? 10 : 12],
-      status: isDelSwap ? "Delivered" : params[13],
-      stock_category: params[isDelSwap ? 11 : 14],
-      product_id: params[isDelSwap ? 12 : 15] || null,
-      batch_id: params[isDelSwap ? 13 : 16] || null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
+    const hasExplicitId = s.startsWith("INSERT INTO sales (id,");
+    const row = hasExplicitId
+      ? {
+          id: params[0],
+          order_no: params[1],
+          customer: params[2],
+          client_phone: params[3],
+          product: params[4],
+          category: params[5],
+          ordered_qty: Number(params[6]),
+          delivered_qty: 0,
+          cancelled_qty: 0,
+          pending_qty: Number(params[7]),
+          rate: Number(params[8] || 0),
+          GST: Number(params[9] || 0),
+          total_price: Number(params[10] || 0),
+          order_date: params[11],
+          batch_no: params[12],
+          remarks: params[13],
+          status: params[14] || "Pending",
+          stock_category: params[15] || "Available",
+          product_id: params[16] || null,
+          batch_id: params[17] || null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }
+      : {
+          id: nextUuid("30000000"),
+          order_no: params[0],
+          customer: params[1],
+          client_phone: params[2],
+          product: params[3],
+          category: params[4],
+          ordered_qty: Number(params[5]),
+          delivered_qty: isDelSwap ? Number(params[5]) : 0,
+          cancelled_qty: 0,
+          pending_qty: isDelSwap ? 0 : Number(params[6]),
+          rate: Number(params[isDelSwap ? 6 : 7] || 0),
+          GST: isDelSwap ? 0 : Number(params[8] || 0),
+          total_price: Number(params[isDelSwap ? 7 : 9] || 0),
+          order_date: params[isDelSwap ? 8 : 10],
+          batch_no: params[isDelSwap ? 9 : 11],
+          remarks: params[isDelSwap ? 10 : 12],
+          status: isDelSwap ? "Delivered" : params[13],
+          stock_category: params[isDelSwap ? 11 : 14],
+          product_id: params[isDelSwap ? 12 : 15] || null,
+          batch_id: params[isDelSwap ? 13 : 16] || null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
     dbState.sales.push(row);
     return { rows: [{ ...row }], rowCount: 1 };
   }
-  if (s.startsWith("UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, total_price = $6, batch_no = COALESCE($7, batch_no)")) {
-    const sale = dbState.sales.find((r) => r.id === params[13]);
+  if (s.startsWith("DELETE FROM batches WHERE id = $1")) {
+    const before = dbState.batches.length;
+    const removed = dbState.batches.filter((b) => b.id === params[0]);
+    dbState.batches = dbState.batches.filter((b) => b.id !== params[0]);
+    return { rows: removed, rowCount: before - dbState.batches.length };
+  }
+  if (s.startsWith("UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, cancelled_qty = $6, total_price = $7, batch_no = COALESCE($8, batch_no)")) {
+    const sale = dbState.sales.find((r) => r.id === params[14]);
     if (sale) {
       sale.customer = params[0];
       sale.client_phone = params[1];
       sale.product = params[2];
       sale.ordered_qty = Number(params[3]);
       sale.pending_qty = Number(params[4]);
-      sale.total_price = Number(params[5]);
-      if (params[6] !== null && params[6] !== undefined) sale.batch_no = params[6];
-      sale.stock_category = params[7];
-      sale.remarks = params[8];
-      sale.status = params[9];
-      sale.order_date = params[10];
-      sale.product_id = params[11];
-      sale.batch_id = params[12];
+      sale.cancelled_qty = Number(params[5]);
+      sale.total_price = Number(params[6]);
+      if (params[7] !== null && params[7] !== undefined) sale.batch_no = params[7];
+      sale.stock_category = params[8];
+      sale.remarks = params[9];
+      sale.status = params[10];
+      sale.order_date = params[11];
+      sale.product_id = params[12];
+      sale.batch_id = params[13];
       sale.updated_at = new Date().toISOString();
     }
     return { rows: sale ? [{ ...sale }] : [], rowCount: sale ? 1 : 0 };
   }
-  if (s.startsWith("UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, total_price = $6, batch_no = $7")) {
+  if (s.startsWith("UPDATE sales SET customer = $1, client_phone = $2, product = $3, ordered_qty = $4, pending_qty = $5, cancelled_qty = $6, total_price = $7, batch_no = $8")) {
     const sale = dbState.sales.find((r) => r.id === params[params.length - 1]);
     if (sale) {
       sale.customer = params[0];
@@ -536,17 +758,38 @@ async function executeMockSql(sql, params = []) {
       sale.product = params[2];
       sale.ordered_qty = Number(params[3]);
       sale.pending_qty = Number(params[4]);
-      sale.total_price = Number(params[5]);
-      sale.batch_no = params[6];
-      sale.stock_category = params[7];
-      sale.remarks = params[8];
-      sale.status = params[9];
-      if (params[10]) sale.product_id = params[10];
-      if (params[11]) sale.batch_id = params[11];
-      if (params.length === 14) sale.order_date = params[12];
+      sale.cancelled_qty = Number(params[5]);
+      sale.total_price = Number(params[6]);
+      sale.batch_no = params[7];
+      sale.stock_category = params[8];
+      sale.remarks = params[9];
+      sale.status = params[10];
+      if (params[11]) sale.product_id = params[11];
+      if (params[12]) sale.batch_id = params[12];
+      if (params.length === 15) sale.order_date = params[13];
       sale.updated_at = new Date().toISOString();
     }
     return { rows: sale ? [{ ...sale }] : [], rowCount: 1 };
+  }
+  if (s.startsWith("UPDATE sales SET ") && s.includes("updated_at = CURRENT_TIMESTAMP WHERE id = $") && !s.includes("delivered_qty = $1, cancelled_qty = $2")) {
+    const idVal = params[params.length - 1];
+    const sale = dbState.sales.find((r) => r.id === idVal);
+    if (sale) {
+      const m = s.match(/UPDATE sales SET (.*), updated_at = CURRENT_TIMESTAMP WHERE id = \$\d+/);
+      if (m) {
+        const assigns = m[1].split(",").map((x) => x.trim());
+        assigns.forEach((a, idx) => {
+          const colMatch = a.match(/^"([^"]+)" = \$(\d+)$/);
+          if (colMatch) sale[colMatch[1]] = params[Number(colMatch[2]) - 1];
+          else if (idx < params.length - 1) {
+            const plain = a.split("=")[0].trim();
+            sale[plain] = params[idx];
+          }
+        });
+      }
+      sale.updated_at = new Date().toISOString();
+    }
+    return { rows: sale ? [{ ...sale }] : [], rowCount: sale ? 1 : 0 };
   }
   if (s.startsWith("UPDATE sales SET product = $1, category = $2, batch_no = $3")) {
     const sale = dbState.sales.find((r) => r.id === params[10]);
@@ -599,14 +842,16 @@ async function executeMockSql(sql, params = []) {
     return { rows: [], rowCount: 1 };
   }
   if (s.startsWith("DELETE FROM challans WHERE sales_id = $1 AND challan_no LIKE 'P-%'")) {
+    const onlyActive = s.includes("AND is_cancelled = FALSE");
     dbState.challans = dbState.challans.filter(
-      (c) => !(c.sales_id === params[0] && c.challan_no.startsWith("P-") && c.challan_no !== params[1] && c.status !== "Delivered"),
+      (c) => !(c.sales_id === params[0] && c.challan_no.startsWith("P-") && c.challan_no !== params[1] && c.status !== "Delivered" && (!onlyActive || !c.is_cancelled)),
     );
     return { rows: [], rowCount: 1 };
   }
   if (s.startsWith("DELETE FROM challans WHERE sales_id = $1 AND challan_no NOT IN ($2, $3) AND status != 'Delivered'")) {
+    const onlyActive = s.includes("AND is_cancelled = FALSE");
     dbState.challans = dbState.challans.filter(
-      (c) => !(c.sales_id === params[0] && c.challan_no !== params[1] && c.challan_no !== params[2] && c.status !== "Delivered"),
+      (c) => !(c.sales_id === params[0] && c.challan_no !== params[1] && c.challan_no !== params[2] && c.status !== "Delivered" && (!onlyActive || !c.is_cancelled)),
     );
     return { rows: [], rowCount: 1 };
   }
@@ -806,7 +1051,7 @@ async function executeMockSql(sql, params = []) {
   }
 
   // Transaction lookup modal SQL with unresolvedOnly (m.batch_id IS NULL) support
-  if (s.includes("FROM movements m") && s.includes("ORDER BY m.tx_date ASC, m.id ASC")) {
+  if (s.includes("FROM movements m") && s.includes('stock_category AS "stockCategory"')) {
     const [startDate, endDate] = params;
     const batchIdFilter = s.includes("m.batch_id = $3::uuid") ? params[2] : null;
     const prodIdFilter = !batchIdFilter && s.includes("m.product_id = $3::uuid") ? params[2] : null;
@@ -897,19 +1142,74 @@ async function executeMockSql(sql, params = []) {
         });
       }
     }
+    for (const sm of dbState.stock_movements) {
+      if (sm.stock_category === "Hold") continue;
+      const b = dbState.batches.find((x) => x.id === sm.batch_id);
+      const isEditOrRemove = [
+        "sale_delete_restore", "sale_amend_restore", "sale_amend_deduct",
+        "order_group_remove_restore", "order_group_edit_restore", "order_group_edit_deduct",
+        "order_group_merge_restore", "challan_group_edit_restore", "challan_group_edit_deduct",
+        "challan_delete_restore", "delivered_edit_remove_restore", "delivered_edit_restore", "delivered_edit_deduct",
+      ].includes(sm.source_type);
+      if (
+        isEditOrRemove &&
+        !dbState.stock_movements.some((sc) => sc.source_id === sm.source_id && sc.source_type === "sale_create")
+      ) {
+        continue;
+      }
+      movements.push({
+        batch_id: sm.batch_id,
+        product_id: (b && b.product_id) || sm.product_id,
+        product_name: (b && b.product_name) || "",
+        batch_no: (b && b.batch_number) || "UNRESOLVED",
+        category: (b && b.category) || "Standard",
+        tx_date: (sm.effective_date || sm.created_at).slice(0, 10),
+        add_qty: sm.direction === "IN" ? Number(sm.quantity) : 0,
+        sub_qty: sm.direction === "OUT" ? Number(sm.quantity) : 0,
+        source: sm.source_type.includes("cancel") || sm.source_type.includes("restore") ? "sale_cancel" : "sale",
+      });
+    }
+    for (const ch of dbState.challans) {
+      if (
+        ch.is_cancelled &&
+        ch.restored_qty !== null &&
+        ch.restored_qty !== undefined &&
+        Number(ch.restored_qty) > 0 &&
+        !dbState.stock_movements.some(
+          (m) =>
+            m.source_id === ch.id &&
+            ["challan_cancel_restore", "pending_cancel_restore", "challan_delete_restore"].includes(m.source_type),
+        )
+      ) {
+        const b = dbState.batches.find((x) => x.id === ch.batch_id);
+        movements.push({
+          batch_id: ch.batch_id,
+          product_id: (b && b.product_id) || ch.product_id,
+          product_name: (b && b.product_name) || ch.product,
+          batch_no: (b && b.batch_number) || ch.batch_no || "UNRESOLVED",
+          category: (b && b.category) || "Standard",
+          tx_date: (ch.cancelled_at || ch.updated_at || ch.created_at).slice(0, 10),
+          add_qty: Number(ch.restored_qty),
+          sub_qty: 0,
+          source: "sale_cancel",
+        });
+      }
+    }
     for (const sale of dbState.sales) {
       const b = dbState.batches.find((x) => x.id === sale.batch_id);
-      movements.push({
-        batch_id: sale.batch_id,
-        product_id: (b && b.product_id) || sale.product_id,
-        product_name: (b && b.product_name) || sale.product,
-        batch_no: (b && b.batch_number) || sale.batch_no || "UNRESOLVED",
-        category: (b && b.category) || sale.category,
-        tx_date: sale.order_date,
-        add_qty: 0,
-        sub_qty: Number(sale.ordered_qty),
-        source: "sale",
-      });
+      if (!dbState.stock_movements.some((m) => m.source_type === "sale_create" && m.source_id === sale.id)) {
+        movements.push({
+          batch_id: sale.batch_id,
+          product_id: (b && b.product_id) || sale.product_id,
+          product_name: (b && b.product_name) || sale.product,
+          batch_no: (b && b.batch_number) || sale.batch_no || "UNRESOLVED",
+          category: (b && b.category) || sale.category,
+          tx_date: sale.order_date,
+          add_qty: 0,
+          sub_qty: Number(sale.ordered_qty),
+          source: "sale",
+        });
+      }
     }
 
     if (isProductMode) {
@@ -952,6 +1252,8 @@ async function executeMockSql(sql, params = []) {
           g.total_additions += m.add_qty;
           g.total_subtractions += m.sub_qty;
           if (m.source === "purchase" || m.source === "batch") g.purchased_qty += m.add_qty;
+          if (m.source === "sale_cancel") g.cancel_restored_qty += m.add_qty;
+          if (m.source === "sales_return") g.sales_return_qty += m.add_qty;
           g.seq.push(m.add_qty > 0 ? `+${m.add_qty}` : `-${m.sub_qty}`);
         }
       }
@@ -997,6 +1299,8 @@ async function executeMockSql(sql, params = []) {
           g.total_additions += m.add_qty;
           g.total_subtractions += m.sub_qty;
           if (m.source === "purchase" || m.source === "batch") g.purchased_qty += m.add_qty;
+          if (m.source === "sale_cancel") g.cancel_restored_qty += m.add_qty;
+          if (m.source === "sales_return") g.sales_return_qty += m.add_qty;
           g.seq.push(m.add_qty > 0 ? `+${m.add_qty}` : `-${m.sub_qty}`);
         }
       }
@@ -1720,4 +2024,313 @@ test("getLedgerTransactions unresolvedOnly filters strictly batch_id IS NULL ins
   });
   assert.equal(unresolvedTxs.length, 1);
   assert.equal(unresolvedTxs[0].qty, 3);
+});
+
+test("Cancellation preserves sales.ordered_qty, records stock_movements once, and is idempotent on repeat", async () => {
+  const cancelRes1 = await requestJson(server, "PUT", "/api/challans/cancel/CH-0184");
+  assert.equal(cancelRes1.status, 200);
+
+  const saleE = dbState.sales.find((s) => s.id === IDS.saleE202);
+  const saleA = dbState.sales.find((s) => s.id === IDS.saleACR145);
+  assert.equal(saleE.ordered_qty, 10, "ordered_qty must be preserved after cancellation");
+  assert.equal(saleE.cancelled_qty, 10);
+  assert.equal(saleE.pending_qty, 0);
+  assert.equal(saleE.status, "Cancelled");
+  assert.equal(saleA.ordered_qty, 10, "ordered_qty must be preserved after cancellation");
+  assert.equal(saleA.cancelled_qty, 10);
+
+  const chE = dbState.challans.find((c) => c.id === IDS.chE202);
+  const chA = dbState.challans.find((c) => c.id === IDS.chACR145);
+  assert.equal(chE.restored_qty, 10);
+  assert.equal(chA.restored_qty, 10);
+
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchE202_0).available_qty, 75);
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 20);
+  assert.equal(dbState.stock_movements.length, 2);
+
+  // Repeat cancellation must be idempotent and never restore a second time or blank restored_qty
+  const cancelRes2 = await requestJson(server, "PUT", "/api/challans/cancel/CH-0184");
+  assert.equal(cancelRes2.status, 200);
+  assert.equal(cancelRes2.body.alreadyCancelled, true);
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchE202_0).available_qty, 75);
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 20);
+  assert.equal(dbState.stock_movements.length, 2);
+});
+
+test("Pending P- cancel keeps active CH- intact and sets sales.pending_qty accurately", async () => {
+  dbState.sales = [
+    {
+      id: IDS.saleACR145,
+      order_no: "ORD-PART",
+      customer: "ansh",
+      product: "ACR 145",
+      category: "Regular",
+      ordered_qty: 10,
+      delivered_qty: 0,
+      cancelled_qty: 0,
+      pending_qty: 10,
+      order_date: "2026-12-23",
+      batch_no: "S-33",
+      stock_category: "Available",
+      status: "Confirmed",
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+  dbState.challans = [
+    {
+      id: IDS.chACR145,
+      challan_no: "CH-0200",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 6,
+      status: "Confirmed",
+      created_at: "2026-12-23",
+      stock_category: "Available",
+      is_cancelled: false,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+    {
+      id: IDS.chPendingP,
+      challan_no: "P-0200",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 4,
+      status: "Pending",
+      created_at: "2026-12-23",
+      stock_category: "Available",
+      is_cancelled: false,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+
+  const cancelP = await requestJson(server, "PUT", "/api/pending-orders/group/P-0200/cancel");
+  assert.equal(cancelP.status, 200);
+
+  const sale = dbState.sales[0];
+  assert.equal(sale.ordered_qty, 10);
+  assert.equal(sale.cancelled_qty, 4);
+  assert.equal(sale.pending_qty, 6, "Remaining CH-0200 must stay in pending_qty");
+  assert.equal(sale.status, "Confirmed");
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 14);
+});
+
+test("Legacy P-3769 (restored_qty = 2, sales.ordered_qty = 0) reports +2 cancelRestoredQty in Daily Export", async () => {
+  dbState.sales = [
+    {
+      id: IDS.saleACR145,
+      order_no: "ORD-P3769",
+      customer: "legacy",
+      product: "ACR 145",
+      category: "ACRIKA",
+      ordered_qty: 0,
+      delivered_qty: 0,
+      cancelled_qty: 0,
+      pending_qty: 0,
+      order_date: "2026-12-21",
+      batch_no: "S-33",
+      stock_category: "Available",
+      status: "Cancelled",
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+  dbState.challans = [
+    {
+      id: IDS.chPendingP,
+      challan_no: "P-3769",
+      sales_id: IDS.saleACR145,
+      customer: "legacy",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 2,
+      restored_qty: 2,
+      status: "Cancelled",
+      is_cancelled: true,
+      cancelled_at: "2026-12-22T10:00:00Z",
+      created_at: "2026-12-21",
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+
+  const ledger = await getDailyExportLedger({
+    startDate: "2026-12-20",
+    endDate: "2026-12-23",
+    viewMode: "product_batch",
+  });
+  const s33 = ledger.items.find((i) => i.batchId === IDS.batchACR145_S33);
+  assert.equal(s33.cancelRestoredQty, 2);
+});
+
+test("DELETE /api/challans/group refuses uncancelled active challans with HTTP 400", async () => {
+  const delRes = await requestJson(server, "DELETE", "/api/challans/group/CH-0184");
+  assert.equal(delRes.status, 400);
+  assert.equal(dbState.challans.length, 2);
+});
+
+test("PUT /api/sales/:id respects cancelled_qty, rejects editing Cancelled sale, and handleOrderGroupUpdate persists clamped cancelled_qty", async () => {
+  dbState.sales = [
+    {
+      id: IDS.saleACR145,
+      order_no: "ORD-PART-CAN",
+      customer: "ansh",
+      product: "ACR 145",
+      category: "Regular",
+      ordered_qty: 10,
+      delivered_qty: 0,
+      cancelled_qty: 4,
+      pending_qty: 6,
+      rate: 10,
+      total_price: 100,
+      order_date: "2026-12-23",
+      batch_no: "S-33",
+      stock_category: "Available",
+      status: "Confirmed",
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+  dbState.challans = [
+    {
+      id: IDS.chACR145,
+      challan_no: "CH-0300",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 6,
+      status: "Confirmed",
+      is_cancelled: false,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+
+  // S-33 starts at 10 available. Edit ordered_qty 10 -> 12: must restore ONLY 6 (not 10!), deduct 8 -> net -2 => available = 8.
+  const incRes = await requestJson(server, "PUT", `/api/sales/${IDS.saleACR145}`, {
+    ordered_qty: 12,
+  });
+  assert.equal(incRes.status, 200);
+  assert.equal(incRes.body.ordered_qty, 12);
+  assert.equal(incRes.body.cancelled_qty, 4);
+  assert.equal(incRes.body.pending_qty, 8);
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 8);
+
+  // Reduce below existing cancelled_qty (12 -> 3) via handleOrderGroupUpdate: cancelled_qty must clamp to 3 (not 4 > 3!)
+  const clampRes = await requestJson(server, "PUT", "/api/orders/group/ORD-PART-CAN", {
+    customer: "ansh",
+    date: "2026-12-23",
+    originalSalesIds: [IDS.saleACR145],
+    removedSalesIds: [],
+    items: [
+      { id: IDS.saleACR145, salesId: IDS.saleACR145, product: "ACR 145", batch_no: "S-33", quantity: 3, stock_category: "Available" },
+    ],
+  });
+  assert.equal(clampRes.status, 200);
+  const clamped = dbState.sales[0];
+  assert.equal(clamped.ordered_qty, 3);
+  assert.equal(clamped.cancelled_qty, 3);
+  assert.equal(clamped.pending_qty, 0);
+  assert.equal(clamped.status, "Cancelled");
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 16, "Restored active 8: 8 + 8 = 16");
+
+  // Attempt to edit or reactivate a Cancelled sale must fail HTTP 400 and never touch stock
+  const reactivateRes = await requestJson(server, "PUT", `/api/sales/${IDS.saleACR145}`, {
+    ordered_qty: 5,
+    status: "Pending",
+  });
+  assert.equal(reactivateRes.status, 400);
+  assert.equal(dbState.batches.find((b) => b.id === IDS.batchACR145_S33).available_qty, 16);
+});
+
+test("PUT /api/challans/group preserves historical cancelled rows, CH- cancel leaves Confirmed P- intact, and DELETE /api/batches/:id returns 409 when movements exist", async () => {
+  dbState.sales = [
+    {
+      id: IDS.saleACR145,
+      order_no: "ORD-MIX",
+      customer: "ansh",
+      product: "ACR 145",
+      category: "Regular",
+      ordered_qty: 12,
+      delivered_qty: 0,
+      cancelled_qty: 2,
+      pending_qty: 10,
+      order_date: "2026-12-23",
+      batch_no: "S-33",
+      stock_category: "Available",
+      status: "Confirmed",
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+  const histCancelId = "40000000-0000-4000-8000-000000000099";
+  dbState.challans = [
+    {
+      id: histCancelId,
+      challan_no: "P-0399",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 2,
+      restored_qty: 2,
+      status: "Cancelled",
+      is_cancelled: true,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+    {
+      id: IDS.chACR145,
+      challan_no: "CH-0400",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 6,
+      status: "Confirmed",
+      is_cancelled: false,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+    {
+      id: IDS.chPendingP,
+      challan_no: "P-0400",
+      sales_id: IDS.saleACR145,
+      customer: "ansh",
+      product: "ACR 145",
+      batch_no: "S-33",
+      quantity: 4,
+      status: "Confirmed",
+      is_cancelled: false,
+      product_id: IDS.prodACR145,
+      batch_id: IDS.batchACR145_S33,
+    },
+  ];
+
+  // Editing CH-0400 must preserve historical P-0399 (restored_qty = 2)
+  const chEditRes = await requestJson(server, "PUT", "/api/challans/group/CH-0400", {
+    customer: "ansh",
+    date: "2026-12-23",
+    originalChallanIds: [IDS.chACR145],
+    originalSalesIds: [IDS.saleACR145],
+    items: [
+      { id: IDS.chACR145, salesId: IDS.saleACR145, product: "ACR 145", batch_no: "S-33", quantity: 10, stock_category: "Available" },
+    ],
+  });
+  assert.equal(chEditRes.status, 200);
+  const preservedHist = dbState.challans.find((c) => c.id === histCancelId);
+  assert.ok(preservedHist, "Historical cancelled row must NOT be deleted by CH- group cleanup");
+  assert.equal(preservedHist.restored_qty, 2);
+
+  // Batch with stock_movements cannot be deleted (HTTP 409)
+  const delBatchRes = await requestJson(server, "DELETE", `/api/batches/${IDS.batchACR145_S33}`);
+  assert.equal(delBatchRes.status, 409);
+  assert.ok(dbState.batches.some((b) => b.id === IDS.batchACR145_S33));
 });

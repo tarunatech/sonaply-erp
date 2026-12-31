@@ -7,7 +7,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Download, Printer, Search, Pencil } from "lucide-react";
+import { CancelOrderDialog } from "@/components/CancelOrderDialog";
+import { Download, Printer, Search, Pencil, Ban } from "lucide-react";
 
 const renderCustomer = (customerName: string) => {
   const match = customerName.match(/(.*?)\s*\(([^)]+)\)$/);
@@ -25,14 +26,23 @@ const renderCustomer = (customerName: string) => {
 export default function DeliveredDeliveries() {
   const navigate = useNavigate();
   const [challans, setChallans] = useState<Challan[]>([]);
+  const [allChallans, setAllChallans] = useState<Challan[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
   const [filter, setFilter] = useState("");
+  const [cancelOrderGroup, setCancelOrderGroup] = useState<{
+    challanNo: string;
+    salesId: string;
+    customer: string;
+    orderNo: string;
+    cancelTargetRef: string;
+  } | null>(null);
 
   const [page, setPage] = useState(1);
   const pageSize = 25;
 
   const refresh = useCallback(async () => {
     const [c, s] = await Promise.all([getChallans(), getSales()]);
+    setAllChallans(c);
     // Only include non-cancelled Delivered challans with quantity > 0
     setChallans(c.filter(challan => challan.status === "Delivered" && !challan.isCancelled && Number(challan.quantity) > 0));
     setSales(s);
@@ -271,16 +281,47 @@ export default function DeliveredDeliveries() {
                         </div>
                       </TableCell>
                       <TableCell className="border-2 border-slate-300 px-4 py-3 font-medium">
-                        <div className="flex flex-col gap-1">
-                          <span className="font-mono text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 w-fit">
-                            {group.challanNo}
-                          </span>
-                          {group.billNo && (
-                            <span className="font-mono text-[10px] font-bold text-blue-800 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 w-fit">
-                              Bill: {group.billNo}
-                            </span>
-                          )}
-                        </div>
+                        {(() => {
+                          const parentSale = salesMap.get(group.salesId);
+                          const orderNo = parentSale?.orderNo;
+                          const siblingChallans = orderNo
+                            ? Array.from(
+                                new Set(
+                                  allChallans
+                                    .filter(
+                                      (ch) =>
+                                        !ch.isCancelled &&
+                                        ch.status !== "Cancelled" &&
+                                        ch.challanNo !== group.challanNo &&
+                                        salesMap.get(ch.salesId)?.orderNo === orderNo,
+                                    )
+                                    .map((ch) => ch.challanNo),
+                                ),
+                              )
+                            : [];
+                          return (
+                            <div className="flex flex-col gap-1">
+                              <span className="font-mono text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 w-fit">
+                                {group.challanNo}
+                              </span>
+                              {orderNo && (
+                                <span className="font-mono text-[10px] font-semibold text-slate-600 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-200 w-fit">
+                                  Order: {orderNo}
+                                </span>
+                              )}
+                              {siblingChallans.length > 0 && (
+                                <span className="text-[10px] font-medium text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 w-fit">
+                                  Split with: {siblingChallans.join(", ")}
+                                </span>
+                              )}
+                              {group.billNo && (
+                                <span className="font-mono text-[10px] font-bold text-blue-800 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 w-fit">
+                                  Bill: {group.billNo}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </TableCell>
                       <TableCell className="border-2 border-slate-300 px-4 py-3 text-sm min-w-[150px] max-w-[220px] break-words">
                         {renderCustomer(group.customer)}
@@ -337,42 +378,65 @@ export default function DeliveredDeliveries() {
                         </span>
                       </TableCell>
                       <TableCell className="border-2 border-slate-300 px-4 py-3 text-right align-middle no-print">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 text-xs font-semibold text-blue-600 border-blue-200 hover:bg-blue-50 hover:text-blue-700 gap-1.5 shadow-2xs"
-                          onClick={() => {
-                            const parentSale = sales.find(s => s.id === group.salesId);
-                            navigate("/sales", {
-                              state: {
-                                editDeliveredOrder: {
-                                  challanNumber: group.challanNo,
-                                  orderNo: parentSale?.orderNo || group.challanNo,
-                                  customer: group.customer,
-                                  clientPhone: group.clientPhone,
-                                  category: parentSale?.category || "Regular",
-                                  orderDate: group.createdAt ? (typeof group.createdAt === 'string' ? group.createdAt.slice(0, 10) : format(new Date(group.createdAt), "yyyy-MM-dd")) : getLocalDateString(),
-                                  notes: group.items.find(i => i.notes)?.notes || parentSale?.remarks || "",
-                                  originalChallanIds: group.items.map(i => i.id).filter(Boolean),
-                                  items: group.items.map(i => ({
-                                    id: i.id,
-                                    salesId: i.salesId,
-                                    productName: i.product,
-                                    quantity: Number(i.quantity),
-                                    batchNo: i.batchNo || "0",
-                                    stockCategory: i.stockCategory || "Available",
-                                    notes: i.notes || "",
-                                  })),
-                                  returnTo: "/delivered-orders",
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 text-xs font-semibold text-blue-600 border-blue-200 hover:bg-blue-50 hover:text-blue-700 gap-1.5 shadow-2xs"
+                            onClick={() => {
+                              const parentSale = sales.find(s => s.id === group.salesId);
+                              navigate("/sales", {
+                                state: {
+                                  editDeliveredOrder: {
+                                    challanNumber: group.challanNo,
+                                    orderNo: parentSale?.orderNo || group.challanNo,
+                                    customer: group.customer,
+                                    clientPhone: group.clientPhone,
+                                    category: parentSale?.category || "Regular",
+                                    orderDate: group.createdAt ? (typeof group.createdAt === 'string' ? group.createdAt.slice(0, 10) : format(new Date(group.createdAt), "yyyy-MM-dd")) : getLocalDateString(),
+                                    notes: group.items.find(i => i.notes)?.notes || parentSale?.remarks || "",
+                                    originalChallanIds: group.items.map(i => i.id).filter(Boolean),
+                                    items: group.items.map(i => ({
+                                      id: i.id,
+                                      salesId: i.salesId,
+                                      productName: i.product,
+                                      quantity: Number(i.quantity),
+                                      batchNo: i.batchNo || "0",
+                                      stockCategory: i.stockCategory || "Available",
+                                      notes: i.notes || "",
+                                    })),
+                                    returnTo: "/delivered-orders",
+                                  },
                                 },
-                              },
-                            });
-                          }}
-                          title="Edit delivered products (replace product/quantity)"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          Edit
-                        </Button>
+                              });
+                            }}
+                            title="Edit delivered products (replace product/quantity)"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit
+                          </Button>
+                          {(() => {
+                            const parentSale = salesMap.get(group.salesId);
+                            const targetOrderRef = parentSale?.orderNo || group.salesId;
+                            if (!targetOrderRef || parentSale?.status === "Cancelled") return null;
+                            return (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="h-8 text-xs font-semibold text-red-600 border-red-200 hover:bg-red-50 hover:text-red-700 gap-1.5 shadow-2xs"
+                                onClick={() => setCancelOrderGroup({
+                                  ...group,
+                                  orderNo: parentSale?.orderNo || group.challanNo,
+                                  cancelTargetRef: targetOrderRef,
+                                })}
+                                title={`Cancel complete sales order ${parentSale?.orderNo || ""} including all CH/P challans`}
+                              >
+                                <Ban className="h-3.5 w-3.5" />
+                                Cancel Order
+                              </Button>
+                            );
+                          })()}
+                        </div>
                       </TableCell>
                     </TableRow>
                   );
@@ -413,6 +477,18 @@ export default function DeliveredDeliveries() {
             )}
         </CardContent>
       </Card>
+
+      <CancelOrderDialog
+        open={Boolean(cancelOrderGroup)}
+        targetOrderRef={cancelOrderGroup?.cancelTargetRef || null}
+        orderNoLabel={cancelOrderGroup?.orderNo || ""}
+        customerLabel={cancelOrderGroup?.customer || ""}
+        fallbackChallanSummary={cancelOrderGroup?.challanNo || ""}
+        onOpenChange={(open) => {
+          if (!open) setCancelOrderGroup(null);
+        }}
+        onCancelled={refresh}
+      />
     </div>
   );
 }

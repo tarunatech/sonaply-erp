@@ -15,6 +15,7 @@ export interface PeriodSaleDetail {
   orderedQty: number;
   deliveredQty: number;
   pendingQty: number;
+  cancelledQty?: number;
   orderDate: string;
   estimatedDeliveryDate?: string;
   status: string;
@@ -44,6 +45,7 @@ export interface StockBatch {
   isNil?: boolean;
   isCancelled?: boolean;
   isDeadStock?: boolean;
+  independentReturnedQty?: number;
   periodSoldQty?: number;
   periodSalesCount?: number;
   periodSalesDetails?: PeriodSaleDetail[];
@@ -74,6 +76,8 @@ export interface Purchase {
 }
 export interface Sale {
   id: string;
+  productId?: string | null;
+  batchId?: string | null;
   orderNo: string;
   customer: string;
   clientPhone: string;
@@ -82,6 +86,7 @@ export interface Sale {
   orderedQty: number;
   deliveredQty: number;
   pendingQty: number;
+  cancelledQty?: number;
   rate?: number;
   GST?: number;
   totalPrice?: number;
@@ -101,8 +106,103 @@ export interface Sale {
   estimatedDeliveryDate?: string;
   isOrder?: boolean;
 }
+export interface SalesReturnAllocation {
+  id: string;
+  salesReturnId: string;
+  salesId: string;
+  challanId: string;
+  challanNo: string;
+  orderNo?: string | null;
+  allocatedQty: number;
+  notes?: string | null;
+  allocatedBy?: string | null;
+  challanCancelled?: boolean;
+  createdAt?: string;
+}
+export interface CancelOrderAllocationInput {
+  salesReturnId: string;
+  challanId: string;
+  allocatedQty: number;
+  idempotencyKey?: string;
+  notes?: string;
+}
+export interface CancelOrderPreview {
+  orderNo: string;
+  customer: string;
+  orderedQty: number;
+  deliveredQty: number;
+  pendingQty: number;
+  cancelledQty: number;
+  unchallanedPendingQty: number;
+  allocationSupported: boolean;
+  challans: Array<{
+    id: string;
+    salesId: string;
+    challanNo: string;
+    product: string;
+    productId?: string | null;
+    batchNo: string;
+    batchId?: string | null;
+    quantity: number;
+    status: string;
+    stockCategory: string;
+    alreadyLinkedQty: number;
+    alreadyAllocatedQty: number;
+    remainingEligibleQty: number;
+  }>;
+  existingReturns: Array<{
+    id: string;
+    salesReturnId?: string;
+    source: "sales_linked" | "allocated_independent";
+    receiveDate: string;
+    clientName: string;
+    productName: string;
+    batchNo: string;
+    quantity: number;
+    challanId?: string | null;
+    challanNo?: string | null;
+  }>;
+  candidateIndependentReturns: Array<{
+    id: string;
+    clientName: string;
+    clientPhone?: string;
+    receiveDate: string;
+    productName: string;
+    productId?: string | null;
+    batchNo: string;
+    batchId?: string | null;
+    totalQuantity: number;
+    allocatedQty: number;
+    remainingIndependentQty: number;
+    notes?: string;
+    clientMatches: boolean;
+    matchingChallans: Array<{
+      challanId: string;
+      challanNo: string;
+      status: string;
+      remainingEligibleQty: number;
+    }>;
+  }>;
+  calculation: {
+    totalActiveOrderQty: number;
+    totalActiveChallanQty: number;
+    unchallanedPendingQty: number;
+    existingLinkedAndAllocatedQty: number;
+    outstandingRestoreWithoutNewAlloc: number;
+  };
+}
 export interface SaleReturn {
   id: string;
+  returnType?: "sales_linked" | "independent" | "legacy_unallocated";
+  status?: "Active" | "Cancelled";
+  isCancelled?: boolean;
+  cancelledAt?: string | null;
+  cancelledBy?: string | null;
+  cancelNotes?: string | null;
+  salesId?: string | null;
+  challanId?: string | null;
+  challanNo?: string | null;
+  idempotencyKey?: string;
   clientName: string;
   clientPhone: string;
   priceCategory: string;
@@ -112,9 +212,14 @@ export interface SaleReturn {
   batchNo?: string;
   notes?: string;
   createdAt?: string;
+  allocatedQty?: number;
+  remainingIndependentQty?: number;
+  allocations?: SalesReturnAllocation[];
 }
 export interface Challan {
   id: string;
+  productId?: string | null;
+  batchId?: string | null;
   challanNo: string;
   salesId: string;
   customer: string;
@@ -214,7 +319,15 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({ error: "Unknown error" }));
-    throw new Error(error.error || `HTTP error! status: ${res.status}`);
+    const err = new Error(error.error || `HTTP error! status: ${res.status}`) as Error & {
+      status?: number;
+      validationErrors?: OpeningStockImportIssue[];
+      conflicts?: OpeningStockImportIssue[];
+    };
+    err.status = res.status;
+    if (error.validationErrors) err.validationErrors = error.validationErrors;
+    if (error.conflicts) err.conflicts = error.conflicts;
+    throw err;
   }
   return res.json();
 }
@@ -244,6 +357,7 @@ const mapBatch = (b: any): StockBatch => ({
   isNil: b.is_nil,
   isCancelled: b.is_cancelled,
   isDeadStock: b.is_dead_stock,
+  independentReturnedQty: Number(b.independent_returned_qty || 0),
   periodSoldQty: b.period_sold_qty !== undefined ? Number(b.period_sold_qty) : undefined,
   periodSalesCount: b.period_sales_count !== undefined ? Number(b.period_sales_count) : undefined,
   periodSalesDetails: Array.isArray(b.period_sales_details) ? b.period_sales_details : [],
@@ -251,6 +365,8 @@ const mapBatch = (b: any): StockBatch => ({
 
 const mapSale = (s: any): Sale => ({
   id: s.id,
+  productId: s.product_id || null,
+  batchId: s.batch_id || null,
   orderNo: s.order_no,
   customer: s.customer,
   clientPhone: s.client_phone,
@@ -259,6 +375,7 @@ const mapSale = (s: any): Sale => ({
   orderedQty: Number(s.ordered_qty || 0),
   deliveredQty: Number(s.delivered_qty || 0),
   pendingQty: Number(s.pending_qty || 0),
+  cancelledQty: Number(s.cancelled_qty || 0),
   rate: Number(s.rate || 0),
   GST: Number(s.GST || 0),
   totalPrice: Number(s.total_price || 0),
@@ -280,6 +397,16 @@ const mapSale = (s: any): Sale => ({
 
 const mapSaleReturn = (r: any): SaleReturn => ({
   id: r.id,
+  returnType: r.return_type || "independent",
+  status: r.status || "Active",
+  isCancelled: r.status === "Cancelled",
+  cancelledAt: r.cancelled_at || null,
+  cancelledBy: r.cancelled_by || null,
+  cancelNotes: r.cancel_notes || null,
+  salesId: r.sales_id || null,
+  challanId: r.challan_id || null,
+  challanNo: r.challan_no || null,
+  idempotencyKey: r.idempotency_key || undefined,
   clientName: r.client_name,
   clientPhone: r.client_phone,
   priceCategory: r.price_category,
@@ -289,10 +416,22 @@ const mapSaleReturn = (r: any): SaleReturn => ({
   batchNo: r.batch_no,
   notes: r.notes,
   createdAt: r.created_at,
+  allocatedQty: r.allocated_qty !== undefined ? Number(r.allocated_qty) : 0,
+  remainingIndependentQty:
+    r.status === "Cancelled"
+      ? 0
+      : r.remaining_independent_qty !== undefined
+        ? Number(r.remaining_independent_qty)
+        : r.return_type === "independent"
+          ? Number(r.quantity || 0)
+          : 0,
+  allocations: Array.isArray(r.allocations) ? r.allocations : [],
 });
 
 const mapChallan = (c: any): Challan => ({
   id: c.id,
+  productId: c.product_id || null,
+  batchId: c.batch_id || null,
   challanNo: c.challan_no,
   salesId: c.sales_id,
   customer: c.customer,
@@ -544,6 +683,98 @@ export const updateBatch = (id: string, updates: Partial<StockBatch>) => {
 export const deleteBatch = (id: string) =>
   request(`/batches/${id}`, { method: "DELETE" });
 
+export interface OpeningStockImportRowInput {
+  rowNumber: number;
+  productName: string;
+  category: string;
+  batchNum: string;
+  supplier: string;
+  date: string;
+  availableQty: number | string;
+  damageQty: number | string;
+  displayQty: number | string;
+  description: string;
+  isNil: boolean | string;
+  isCancelled: boolean | string;
+}
+
+export interface OpeningStockImportIssue {
+  rowNumber: number;
+  productName: string;
+  batchNum: string;
+  message: string;
+  reasonCode?: string;
+}
+
+export interface OpeningStockCategorySummary {
+  category: string;
+  products: number;
+  batches: number;
+  availableQty: number;
+  damageQty: number;
+  displayQty: number;
+  totalQty: number;
+}
+
+export interface OpeningStockPreviewResponse {
+  canImport: boolean;
+  totalRows: number;
+  validRowCount: number;
+  totalProducts: number;
+  totalBatches: number;
+  totals: {
+    availableQty: number;
+    damageQty: number;
+    displayQty: number;
+    totalQty: number;
+  };
+  totalsByCategory: OpeningStockCategorySummary[];
+  rows: Array<{
+    rowNumber: number;
+    productName: string;
+    category: string;
+    batchNum: string;
+    supplier: string;
+    date: string;
+    availableQty: number;
+    damageQty: number;
+    displayQty: number;
+    quantity: number;
+    description: string;
+    isNil: boolean;
+    isCancelled: boolean;
+  }>;
+  validationErrors: OpeningStockImportIssue[];
+  conflicts: OpeningStockImportIssue[];
+}
+
+export interface OpeningStockImportResponse {
+  success: boolean;
+  importedCount: number;
+  totalProducts: number;
+  totalBatches: number;
+  totals: {
+    availableQty: number;
+    damageQty: number;
+    displayQty: number;
+    totalQty: number;
+  };
+  totalsByCategory: OpeningStockCategorySummary[];
+  batches: StockBatch[];
+}
+
+export const previewOpeningStockImport = (rows: OpeningStockImportRowInput[]) =>
+  request<OpeningStockPreviewResponse>("/opening-stock/preview", {
+    method: "POST",
+    body: JSON.stringify({ rows }),
+  });
+
+export const importOpeningStock = (rows: OpeningStockImportRowInput[]) =>
+  request<OpeningStockImportResponse>("/opening-stock/import", {
+    method: "POST",
+    body: JSON.stringify({ rows }),
+  });
+
 // Purchases
 export const getPurchases = async () =>
   (await request<any[]>("/purchases")).map(mapPurchase);
@@ -720,7 +951,7 @@ export const deleteSale = (id: string) =>
 export const getSalesReturns = async () =>
   (await request<any[]>("/sales-returns")).map(mapSaleReturn);
 export const addSalesReturn = (r: Omit<SaleReturn, "id" | "createdAt">) => {
-  const body = {
+  const body: any = {
     client_name: r.clientName,
     client_phone: r.clientPhone,
     price_category: r.priceCategory,
@@ -729,14 +960,22 @@ export const addSalesReturn = (r: Omit<SaleReturn, "id" | "createdAt">) => {
     quantity: r.quantity,
     batch_no: r.batchNo,
     notes: r.notes,
+    return_type: r.returnType || (r.challanId || r.salesId ? "sales_linked" : "independent"),
   };
+  if (r.challanId !== undefined) body.challan_id = r.challanId;
+  if (r.salesId !== undefined) body.sales_id = r.salesId;
+  if (r.challanNo !== undefined) body.challan_no = r.challanNo;
+  if (r.idempotencyKey !== undefined) body.idempotency_key = r.idempotencyKey;
   return request<any>("/sales-returns", {
     method: "POST",
     body: JSON.stringify(body),
   }).then(mapSaleReturn);
 };
 
-export const updateSalesReturn = (id: string, updates: Partial<SaleReturn>) => {
+export const updateSalesReturn = (
+  id: string,
+  updates: Partial<SaleReturn> & { batchId?: string | null; editIdempotencyKey?: string },
+) => {
   const body: any = {};
   if (updates.clientName !== undefined) body.client_name = updates.clientName;
   if (updates.clientPhone !== undefined) body.client_phone = updates.clientPhone;
@@ -745,7 +984,12 @@ export const updateSalesReturn = (id: string, updates: Partial<SaleReturn>) => {
   if (updates.productName !== undefined) body.product_name = updates.productName;
   if (updates.quantity !== undefined) body.quantity = updates.quantity;
   if (updates.batchNo !== undefined) body.batch_no = updates.batchNo;
+  if (updates.batchId !== undefined) body.batch_id = updates.batchId;
   if (updates.notes !== undefined) body.notes = updates.notes;
+  if (updates.returnType !== undefined) body.return_type = updates.returnType;
+  if (updates.challanId !== undefined) body.challan_id = updates.challanId;
+  if (updates.salesId !== undefined) body.sales_id = updates.salesId;
+  if (updates.editIdempotencyKey !== undefined) body.edit_idempotency_key = updates.editIdempotencyKey;
 
   return request<any>(`/sales-returns/${id}`, {
     method: "PUT",
@@ -755,6 +999,39 @@ export const updateSalesReturn = (id: string, updates: Partial<SaleReturn>) => {
 
 export const deleteSalesReturn = (id: string) =>
   request(`/sales-returns/${id}`, { method: "DELETE" });
+
+export const cancelSalesReturn = (
+  id: string,
+  payload?: { cancelDate?: string; notes?: string },
+) =>
+  request<{
+    success: boolean;
+    alreadyCancelled: boolean;
+    salesReturn: SaleReturn;
+    reversedQty: number;
+  }>(`/sales-returns/${id}/cancel`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  }).then((res) => ({
+    ...res,
+    salesReturn: mapSaleReturn(res.salesReturn),
+  }));
+
+export const allocateIndependentReturn = (
+  salesReturnId: string,
+  payload: {
+    salesId?: string;
+    orderNo?: string;
+    challanId: string;
+    allocatedQty: number;
+    idempotencyKey?: string;
+    notes?: string;
+  },
+) =>
+  request<any>(`/sales-returns/${encodeURIComponent(salesReturnId)}/allocate`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 
 // Challans
 export const getChallans = async () =>
@@ -824,6 +1101,8 @@ export const updateOrderGroup = (
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
+        ...(item.mergedIds && item.mergedIds.length > 0 ? { mergedIds: item.mergedIds } : {}),
+        ...(item.mergedSalesIds && item.mergedSalesIds.length > 0 ? { mergedSalesIds: item.mergedSalesIds } : {}),
         product: item.productName || item.product,
         quantity: item.quantity,
         batch_no: item.batchNo,
@@ -850,6 +1129,8 @@ export const updateChallanGroup = (
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
+        ...(item.mergedIds && item.mergedIds.length > 0 ? { mergedIds: item.mergedIds } : {}),
+        ...(item.mergedSalesIds && item.mergedSalesIds.length > 0 ? { mergedSalesIds: item.mergedSalesIds } : {}),
         product: item.productName || item.product,
         quantity: item.quantity,
         batch_no: item.batchNo,
@@ -876,6 +1157,8 @@ export const updateDeliveredOrderGroup = (
       items: payload.items.map((item) => ({
         id: item.id,
         salesId: item.salesId,
+        ...(item.mergedIds && item.mergedIds.length > 0 ? { mergedIds: item.mergedIds } : {}),
+        ...(item.mergedSalesIds && item.mergedSalesIds.length > 0 ? { mergedSalesIds: item.mergedSalesIds } : {}),
         product: item.productName || item.product,
         quantity: item.quantity,
         batch_no: item.batchNo,
@@ -892,6 +1175,21 @@ export const deleteChallanGroup = (challanNumber: string) =>
 export const cancelChallanGroup = (challanNumber: string) =>
   request<any>(`/challans/cancel/${encodeURIComponent(challanNumber)}`, {
     method: "PUT",
+  });
+export const getCancelOrderPreview = (idOrOrderNo: string) =>
+  request<CancelOrderPreview>(
+    `/sales/${encodeURIComponent(idOrOrderNo)}/cancel-preview`,
+  );
+
+export const cancelSalesOrder = (
+  idOrOrderNo: string,
+  payload?: { allocations?: CancelOrderAllocationInput[] },
+) =>
+  request<any>(`/sales/${encodeURIComponent(idOrOrderNo)}/cancel`, {
+    method: "PUT",
+    ...(payload && payload.allocations && payload.allocations.length > 0
+      ? { body: JSON.stringify({ allocations: payload.allocations }) }
+      : {}),
   });
 export const cancelPendingDeliveryGroup = (groupKey: string) =>
   request<any>(`/pending-orders/group/${encodeURIComponent(groupKey)}/cancel`, {
@@ -1072,6 +1370,7 @@ export const getDailyExportLedger = (params: {
 
 export const getDailyExportLedgerTransactions = (params: {
   batchId?: string | null;
+  batchNo?: string | null;
   productId?: string | null;
   productName?: string;
   unresolvedOnly?: boolean;
@@ -1082,6 +1381,7 @@ export const getDailyExportLedgerTransactions = (params: {
   qs.set("startDate", params.startDate);
   qs.set("endDate", params.endDate);
   if (params.batchId) qs.set("batchId", params.batchId);
+  if (params.batchNo) qs.set("batchNo", params.batchNo);
   if (params.productId) qs.set("productId", params.productId);
   if (params.productName) qs.set("productName", params.productName);
   if (params.unresolvedOnly) qs.set("unresolvedOnly", "true");
@@ -1095,10 +1395,14 @@ export const exportCSV = (
   if (!data.length) return;
   const headers = Object.keys(data[0]);
   const csv = [
-    headers.join(","),
-    ...data.map((r) => headers.map((h) => `"${r[h] ?? ""}"`).join(",")),
+    headers.map((h) => `"${String(h).replace(/"/g, '""')}"`).join(","),
+    ...data.map((r) =>
+      headers
+        .map((h) => `"${String(r[h] ?? "").replace(/"/g, '""')}"`)
+        .join(","),
+    ),
   ].join("\n");
-  const blob = new Blob([csv], { type: "text/csv" });
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = filename;

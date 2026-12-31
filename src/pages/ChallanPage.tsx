@@ -472,13 +472,21 @@ export default function ChallanPage() {
 
   const handleCancel = async (challanNo: string) => {
     const ok = window.confirm(
-      `Cancel challan ${challanNo}? Stock will be restored if delivered.`,
+      `Cancel challan ${challanNo}? Remaining unreturned stock will be restored.`,
     );
     if (!ok) return;
-    await cancelChallanGroup(challanNo);
-    window.dispatchEvent(new CustomEvent("erp-stock-updated"));
-    refresh();
-    toast({ title: "Challan cancelled" });
+    try {
+      await cancelChallanGroup(challanNo);
+      window.dispatchEvent(new CustomEvent("erp-stock-updated"));
+      await refresh();
+      toast({ title: "Challan cancelled" });
+    } catch (err: any) {
+      toast({
+        title: "Cancel Failed",
+        description: err.message || "Unable to cancel challan",
+        variant: "destructive",
+      });
+    }
   };
 
   const printChallan = async (group: any) => {
@@ -536,7 +544,6 @@ export default function ChallanPage() {
         : itemBatches[0];
       const productCategory = currentBatch?.category || itemBatches[0]?.category || itemSale?.category || "-";
       const batch = item.batchNo || itemSale?.batchNo || "";
-      const description = item.description || itemSale?.description || currentBatch?.description || "";
 
       return `
         <div class="item">
@@ -545,7 +552,6 @@ export default function ChallanPage() {
             <div class="c-prod">
               <div>${item.product}</div>
               ${batch ? `<div class="sub-batch">Batch: ${batch}</div>` : ""}
-              ${description ? `<div class="sub-desc">Desc: ${description}</div>` : ""}
               ${item.stockCategory && item.stockCategory !== 'Available' ? `<div class="sub-desc">[${item.stockCategory}]</div>` : ""}
             </div>
             <div class="c-qty">${item.quantity}</div>

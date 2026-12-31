@@ -100,23 +100,26 @@ function toJsonParam(value) {
  * Never throws so business operations are never disrupted by logging failures.
  */
 async function logAudit(req, entry) {
-  try {
-    const {
-      module,
-      action,
-      entityType,
-      entityId = null,
-      entityName = null,
-      summary = null,
-      oldData = null,
-      newData = null,
-      actor = null,
-    } = entry;
+  const {
+    module,
+    action,
+    entityType,
+    entityId = null,
+    entityName = null,
+    summary = null,
+    oldData = null,
+    newData = null,
+    actor = null,
+    client = null,
+    throwOnError = false,
+  } = entry;
 
+  try {
     const resolved = resolveActor(req, actor);
     const ipAddress = getClientIp(req);
+    const q = client || db;
 
-    await db.query(
+    await q.query(
       `INSERT INTO audit_logs (
         user_id, username, user_role,
         module, action, entity_type, entity_id, entity_name,
@@ -139,6 +142,9 @@ async function logAudit(req, entry) {
     );
   } catch (err) {
     console.error("Audit log write failed:", err.message);
+    if (throwOnError) {
+      throw err;
+    }
   }
 }
 
