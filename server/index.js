@@ -25,163 +25,18 @@ app.use(compression());
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
-ensureAuditLogsTable().catch((err) => {
-  console.error("Audit logs table initialization failed:", err.message);
-});
-
 const PORT = process.env.PORT || 5000;
 
-async function ensureDeliveredAtColumn() {
-  try {
-    await db.query(
-      "ALTER TABLE sales ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP",
-    );
-  } catch (err) {
-    // Ignore legacy table errors
-  }
-}
+const milestone1Migration = require("./migrations/milestone1_batch_identity");
+const coreRuntimeSchema = require("./migrations/core_runtime_schema");
+const step17Migration = require("./migrations/step17_batch_rename_notifications");
+const milestone2Migration = require("./migrations/milestone2_stock_movements");
+const milestone3Migration = require("./migrations/milestone3_sales_returns_linking");
+const milestone4Migration = require("./migrations/milestone4_return_allocations");
+const milestone5Migration = require("./migrations/milestone5_sales_returns_cancellation");
 
-ensureDeliveredAtColumn().catch(() => {});
-
-async function ensureChallanCancelColumns() {
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS is_cancelled BOOLEAN DEFAULT FALSE",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS is_built BOOLEAN DEFAULT FALSE",
-  );
-  await db.query("ALTER TABLE challans ADD COLUMN IF NOT EXISTS bill_no TEXT");
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS restored_qty INTEGER",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS is_challan_generated BOOLEAN DEFAULT FALSE",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
-  );
-  await db.query(
-    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS cancelled_qty INTEGER NOT NULL DEFAULT 0",
-  );
-}
-
-ensureChallanCancelColumns().catch((err) => {
-  console.error("Challan column initialization failed:", err.message);
-});
-
-async function ensureStockMovementsSchema() {
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS stock_movements (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      movement_type TEXT NOT NULL CHECK (movement_type IN ('IN', 'OUT')),
-      source_type TEXT NOT NULL,
-      source_id TEXT,
-      idempotency_key TEXT UNIQUE,
-      product_id UUID REFERENCES products(id),
-      batch_id UUID NOT NULL REFERENCES batches(id),
-      stock_category TEXT NOT NULL DEFAULT 'Available' CHECK (stock_category IN ('Available', 'Display', 'Damage', 'Hold')),
-      quantity INTEGER NOT NULL CHECK (quantity > 0),
-      balance_before INTEGER NOT NULL,
-      balance_after INTEGER NOT NULL,
-      effective_date DATE NOT NULL DEFAULT CURRENT_DATE,
-      notes TEXT,
-      actor_id TEXT,
-      actor_name TEXT,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-}
-
-ensureStockMovementsSchema().catch(() => {});
-
-async function ensureSaleDamageColumns() {
-  await db.query(
-    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS damage_qty INTEGER DEFAULT 0",
-  );
-}
-
-ensureSaleDamageColumns().catch((err) => {
-  console.error("Sales damage column initialization failed:", err.message);
-});
-
-async function ensureSalesStatusConstraint() {
-  try {
-    await db.query(
-      "ALTER TABLE sales DROP CONSTRAINT IF EXISTS sales_status_check",
-    );
-    await db.query(
-      "ALTER TABLE sales ADD CONSTRAINT sales_status_check CHECK (status IN ('Pending', 'Confirmed', 'Partial', 'Delivered', 'Cancelled'))",
-    );
-  } catch (err) {
-    console.error("ensureSalesStatusConstraint failed:", err.message);
-  }
-}
-
-ensureSalesStatusConstraint().catch((err) => {
-  console.error("Sales status constraint initialization failed:", err.message);
-});
-
-async function ensureHoldQtyColumn() {
-  await db.query("ALTER TABLE holds ADD COLUMN IF NOT EXISTS held_qty INTEGER");
-}
-
-ensureHoldQtyColumn().catch((err) => {
-  console.error("Holds held_qty column initialization failed:", err.message);
-});
-
-async function ensureOrderClassifiedColumns() {
-  await db.query(
-    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS is_order BOOLEAN DEFAULT FALSE",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS is_order BOOLEAN DEFAULT FALSE",
-  );
-}
-
-ensureOrderClassifiedColumns().catch((err) => {
-  console.error("Order classified column initialization failed:", err.message);
-});
-
-async function ensureDeliveryColumns() {
-  try {
-    await db.query("ALTER TABLE challans ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP");
-    await db.query("ALTER TABLE challans ADD COLUMN IF NOT EXISTS delivery_date DATE");
-    await db.query("ALTER TABLE sales ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP");
-    await db.query(`
-      UPDATE challans 
-      SET delivery_date = COALESCE(CAST(updated_at AS date), created_at),
-          delivered_at = COALESCE(updated_at, CAST(created_at AS timestamp))
-      WHERE status = 'Delivered' AND delivery_date IS NULL
-    `);
-  } catch (err) {
-    console.error("Delivery columns initialization failed:", err.message);
-  }
-}
-
-ensureDeliveryColumns().catch(() => {});
-
-async function ensureSalesReturnTable() {
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS sales_returns (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      client_name TEXT NOT NULL,
-      client_phone TEXT,
-      price_category TEXT,
-      receive_date DATE DEFAULT CURRENT_DATE,
-      product_name TEXT NOT NULL,
-      quantity INTEGER NOT NULL,
-      batch_no TEXT,
-      notes TEXT,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-}
-
-async function ensureChallanNotesTable() {
-  await db.query(`
+async function ensureChallanNotesTable(client = db) {
+  await client.query(`
     CREATE TABLE IF NOT EXISTS challan_notes (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       note TEXT NOT NULL,
@@ -193,20 +48,29 @@ async function ensureChallanNotesTable() {
   `);
 }
 
-ensureChallanNotesTable().catch((err) => {
-  console.error("Challan notes table initialization failed:", err.message);
-});
-
-async function cleanupZeroQtyChallans() {
-  try {
-    await db.query("DELETE FROM challans WHERE quantity <= 0");
-  } catch (err) {
-    console.error("Zero qty challan cleanup failed:", err.message);
+/**
+ * Strictly read-only verification of legacy pre-Milestone runtime columns and
+ * sales_status_check constraint (owned by `core_runtime_schema.js`).
+ * Executes zero ALTER TABLE statements on application startup.
+ */
+async function verifyCoreRuntimeColumns(client = db) {
+  const res = await coreRuntimeSchema.verifyCoreRuntimeSchema(client);
+  if (!res?.ok) {
+    const detail =
+      Array.isArray(res?.failures) && res.failures.length > 0
+        ? res.failures.join("; ")
+        : "missing required pre-Milestone core columns or sales_status_check constraint";
+    const err = new Error(
+      `Core runtime schema verification failed (run core_runtime_schema.js --apply first): ${detail}`,
+    );
+    err.code = "CORE_RUNTIME_SCHEMA_INCOMPLETE";
+    err.failures = res?.failures || [detail];
+    throw err;
   }
+  return res;
 }
 
-cleanupZeroQtyChallans().catch(() => {});
-
+// Explicit maintenance helper only — never invoked automatically during startup.
 async function reconcilePendingChallans() {
   try {
     // Only consider sales with uncancelled P- drafts or active CH- allocations;
@@ -319,8 +183,7 @@ async function reconcilePendingChallans() {
   }
 }
 
-reconcilePendingChallans().catch(() => {});
-
+// Explicit maintenance helper only — never invoked automatically during startup.
 async function fixMixedChallanStatuses() {
   try {
     const mixed = await db.query(`
@@ -330,17 +193,19 @@ async function fixMixedChallanStatuses() {
       WHERE c1.status = 'Delivered' AND c2.status != 'Delivered' AND c2.is_cancelled = FALSE
     `);
     for (const row of mixed.rows) {
-      const newChallanNo = await getNextChallanNumber("CH-");
-      await db.query(
-        `
-        UPDATE challans 
-        SET challan_no = $1 
-        WHERE challan_no = $2 AND status != 'Delivered' AND is_cancelled = FALSE
-      `,
-        [newChallanNo, row.challan_no],
-      );
+      await db.withTransaction(async (client) => {
+        const newChallanNo = await getNextChallanNumber("CH-", client);
+        await client.query(
+          `
+          UPDATE challans
+          SET challan_no = $1
+          WHERE challan_no = $2 AND status != 'Delivered' AND is_cancelled = FALSE
+        `,
+          [newChallanNo, row.challan_no],
+        );
+      });
       console.log(
-        `Separated active items from delivered challan ${row.challan_no} to new challan ${newChallanNo}`,
+        `Separated active items from delivered challan ${row.challan_no}`,
       );
     }
   } catch (err) {
@@ -348,59 +213,221 @@ async function fixMixedChallanStatuses() {
   }
 }
 
-fixMixedChallanStatuses().catch(() => {});
+async function verifyRequiredSchema(client = db, verifiers = {}) {
+  const v = {
+    milestone1: verifiers.milestone1 || milestone1Migration.verifyMigration,
+    step17: verifiers.step17 || step17Migration.verifyStep17Migration,
+    milestone2: verifiers.milestone2 || milestone2Migration.verifyMigration,
+    milestone3:
+      verifiers.milestone3 || milestone3Migration.verifyMilestone3Migration,
+    milestone4:
+      verifiers.milestone4 || milestone4Migration.verifyMilestone4Migration,
+    milestone5:
+      verifiers.milestone5 || milestone5Migration.verifyMilestone5Migration,
+  };
 
-ensureChallanNotesTable().catch((err) => {
-  console.error("Challan notes table initialization failed:", err.message);
-});
+  const failures = [];
+  const warnings = [];
 
-async function ensureDisplayQtyAndStockCategory() {
-  await db.query(
-    "ALTER TABLE batches ADD COLUMN IF NOT EXISTS display_qty INTEGER DEFAULT 0",
-  );
-  await db.query(
-    "ALTER TABLE batches ADD COLUMN IF NOT EXISTS hold_qty INTEGER DEFAULT 0",
-  );
-  await db.query(
-    "ALTER TABLE batches ADD COLUMN IF NOT EXISTS stock_maintain INTEGER DEFAULT 0",
-  );
-  await db.query(
-    "ALTER TABLE batches ADD COLUMN IF NOT EXISTS is_dead_stock BOOLEAN DEFAULT FALSE",
-  );
-  try {
-    await db.query(
-      "UPDATE batches SET display_qty = nil_qty WHERE display_qty = 0 AND nil_qty > 0",
-    );
-  } catch (e) {
-    // Ignore if nil_qty doesn't exist
+  // 1. Milestone 1
+  const m1 = await v.milestone1(client);
+  const m1Ok =
+    typeof m1?.ok === "boolean"
+      ? m1.ok
+      : Boolean(m1?.batchRenameHistoryExists) &&
+        Number(m1?.orphanBatchProductIds || 0) === 0;
+  if (!m1Ok) {
+    const detail =
+      Array.isArray(m1?.failures) && m1.failures.length > 0
+        ? m1.failures.join("; ")
+        : "batch_rename_history or batch/product identity schema missing";
+    failures.push(`Milestone 1 (milestone1_batch_identity.js): ${detail}`);
   }
-  await db.query(
-    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS stock_category TEXT DEFAULT 'Available'",
-  );
-  await db.query(
-    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS estimated_delivery_date DATE",
-  );
-  await db.query(
-    "ALTER TABLE challans ADD COLUMN IF NOT EXISTS stock_category TEXT DEFAULT 'Available'",
-  );
-  try {
-    await db.query(
-      "UPDATE batches SET batch_number = '0' WHERE batch_number IS NULL OR batch_number = '' OR TRIM(batch_number) = ''",
-    );
-    await db.query(
-      "UPDATE purchases SET batch_number = '0' WHERE batch_number IS NULL OR batch_number = '' OR TRIM(batch_number) = ''",
-    );
-  } catch (e) {
-    console.error("Batch setup check failed:", e.message);
+
+  // 2. Step 17
+  const step17 = await v.step17(client);
+  if (!step17?.ok) {
+    const detail =
+      Array.isArray(step17?.failures) && step17.failures.length > 0
+        ? step17.failures.join("; ")
+        : "batch_rename_history notification columns, FKs, or pending index missing";
+    failures.push(`Step 17 (step17_batch_rename_notifications.js): ${detail}`);
   }
+
+  // 3. Milestone 2 (never treat deferred uniqueActivePIndex cleanly without explicit warning)
+  const m2 = await v.milestone2(client);
+  const m2DupCount = Number(m2?.duplicateActivePendingPCount || 0);
+  const m2RequiredOk =
+    typeof m2?.ok === "boolean"
+      ? m2.ok
+      : Boolean(m2?.salesCancelledQtyExists) &&
+        Boolean(m2?.stockMovementsTableExists) &&
+        Boolean(m2?.stockMovementsIndexesExist) &&
+        (Boolean(m2?.uniqueActivePIndexExists) || m2DupCount > 0);
+  if (!m2RequiredOk) {
+    const detail =
+      Array.isArray(m2?.failures) && m2.failures.length > 0
+        ? m2.failures.join("; ")
+        : "stock_movements schema, indexes, or sales.cancelled_qty missing";
+    failures.push(`Milestone 2 (milestone2_stock_movements.js): ${detail}`);
+  }
+  if (Array.isArray(m2?.warnings) && m2.warnings.length > 0) {
+    warnings.push(...m2.warnings);
+  } else if (m2 && m2.uniqueActivePIndexExists === false) {
+    warnings.push(
+      `Milestone 2 warning: idx_challans_unique_active_p is absent (duplicateActivePendingPCount=${m2DupCount})`,
+    );
+  }
+
+  // 4. Milestone 3
+  const m3 = await v.milestone3(client);
+  const m3Ok =
+    typeof m3?.ok === "boolean"
+      ? m3.ok
+      : Boolean(m3?.allColumnsPresent) && Boolean(m3?.allIndexesPresent);
+  if (!m3Ok) {
+    const detail =
+      Array.isArray(m3?.failures) && m3.failures.length > 0
+        ? m3.failures.join("; ")
+        : `missing columns/indexes (${(m3?.missingColumns || []).concat(m3?.missingIndexes || []).join(", ")})`;
+    failures.push(
+      `Milestone 3 (milestone3_sales_returns_linking.js): ${detail}`,
+    );
+  }
+
+  // 5. Milestone 4
+  const m4 = await v.milestone4(client);
+  const m4Ok =
+    typeof m4?.ok === "boolean"
+      ? m4.ok
+      : Boolean(m4?.tableExists) &&
+        Boolean(m4?.allColumnsPresent) &&
+        Boolean(m4?.allIndexesPresent);
+  if (!m4Ok) {
+    const detail =
+      Array.isArray(m4?.failures) && m4.failures.length > 0
+        ? m4.failures.join("; ")
+        : `sales_return_allocations schema/indexes missing`;
+    failures.push(`Milestone 4 (milestone4_return_allocations.js): ${detail}`);
+  }
+
+  // 6. Milestone 5
+  const m5 = await v.milestone5(client);
+  const m5Ok =
+    typeof m5?.ok === "boolean"
+      ? m5.ok
+      : Boolean(m5?.allColumnsPresent) &&
+        Boolean(m5?.hasStatusConstraint) &&
+        Boolean(m5?.hasActiveIndex);
+  if (!m5Ok) {
+    const detail =
+      Array.isArray(m5?.failures) && m5.failures.length > 0
+        ? m5.failures.join("; ")
+        : "sales_returns cancellation columns, constraint, or active index missing";
+    failures.push(
+      `Milestone 5 (milestone5_sales_returns_cancellation.js): ${detail}`,
+    );
+  }
+
+  if (failures.length > 0) {
+    const err = new Error(
+      `Database migration readiness check failed. Refusing to start HTTP server until required migrations are applied:\n - ${failures.join("\n - ")}`,
+    );
+    err.code = "MIGRATION_SCHEMA_INCOMPLETE";
+    err.failures = failures;
+    err.warnings = warnings;
+    throw err;
+  }
+
+  return {
+    ok: true,
+    warnings,
+    migrations: {
+      milestone1: m1,
+      step17,
+      milestone2: m2,
+      milestone3: m3,
+      milestone4: m4,
+      milestone5: m5,
+    },
+  };
 }
 
-ensureDisplayQtyAndStockCategory().catch((err) => {
-  console.error(
-    "Database migration for display_qty / stock_category failed:",
-    err.message,
-  );
-});
+let _initializedState = null;
+let _initializePromise = null;
+let _activeHttpServer = null;
+let _startServerPromise = null;
+
+async function _executeInitializeServer(options = {}) {
+  const dbClient = options.db || db;
+  const deps = options.deps || {};
+
+  const connectivityRes = await dbClient.query("SELECT NOW()");
+  const connectedAt = connectivityRes?.rows?.[0]?.now || null;
+
+  if (deps.ensureAuditLogsTable) {
+    await deps.ensureAuditLogsTable();
+  } else {
+    await ensureAuditLogsTable();
+  }
+
+  if (deps.ensureChallanNotesTable) {
+    await deps.ensureChallanNotesTable(dbClient);
+  } else {
+    await ensureChallanNotesTable(dbClient);
+  }
+
+  if (deps.verifyCoreRuntimeColumns) {
+    await deps.verifyCoreRuntimeColumns(dbClient);
+  } else {
+    await verifyCoreRuntimeColumns(dbClient);
+  }
+
+  const schemaReadiness = deps.verifyRequiredSchema
+    ? await deps.verifyRequiredSchema(dbClient)
+    : await verifyRequiredSchema(dbClient, options.verifiers);
+
+  for (const warningMsg of schemaReadiness.warnings || []) {
+    console.warn(`[STARTUP WARNING] ${warningMsg}`);
+  }
+
+  return {
+    ok: true,
+    connectedAt,
+    warnings: schemaReadiness.warnings || [],
+    schemaReadiness,
+  };
+}
+
+/**
+ * Repeatable, concurrency-safe application startup initialization.
+ * Ensures DB connectivity, required runtime infrastructure tables/columns,
+ * and Milestones 1-5 + Step 17 migration readiness before HTTP listening.
+ */
+async function initializeServer(options = {}) {
+  const useIsolatedRun = Boolean(options.force || options.db || options.deps || options.verifiers);
+
+  if (!useIsolatedRun && _initializedState) {
+    return _initializedState;
+  }
+  if (!useIsolatedRun && _initializePromise) {
+    return _initializePromise;
+  }
+
+  const runPromise = _executeInitializeServer(options);
+  if (useIsolatedRun) {
+    return await runPromise;
+  }
+
+  _initializePromise = runPromise;
+  try {
+    const result = await _initializePromise;
+    _initializedState = result;
+    return result;
+  } finally {
+    _initializePromise = null;
+  }
+}
 
 // Helper for UUID generation if needed in JS, but DB handles it
 const uid = () => require("crypto").randomUUID();
@@ -3519,30 +3546,105 @@ app.put("/api/sales/:id", async (req, res) => {
           updates.status = newPending > 0 ? "Partial" : "Delivered";
 
           if (newPending > 0) {
-            const existingCH = await client.query(
-              "SELECT challan_no FROM challans WHERE sales_id = $1 AND (challan_no LIKE 'CH-%' OR challan_no LIKE 'CH%') AND is_cancelled = FALSE ORDER BY id ASC LIMIT 1",
+            // Lock all challans for this sale inside the transaction (sales -> challans canonical lock order)
+            const lockedChRes = await client.query(
+              `SELECT * FROM challans
+               WHERE sales_id = $1
+               ORDER BY created_at ASC, id ASC
+               FOR UPDATE`,
               [id],
             );
-            const pChallanNum =
-              existingCH.rows.length > 0
-                ? existingCH.rows[0].challan_no.replace(/^CH-?/, "P-")
-                : await getNextChallanNumber("P-", client);
-            await client.query(
-              `INSERT INTO challans
-              (challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled)
-              VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', CURRENT_DATE, $8, $9, FALSE, FALSE, FALSE)`,
-              [
-                pChallanNum,
-                id,
-                sale.customer,
-                sale.client_phone,
-                sale.product,
-                sale.batch_no,
-                newPending,
-                sale.remarks || "",
-                sale.stock_category,
-              ],
+            const activeChallansForSale = lockedChRes.rows.filter(
+              (ch) => !ch.is_cancelled && ch.status !== "Cancelled",
             );
+            const existingPendingPRows = activeChallansForSale.filter(
+              (ch) =>
+                ch.challan_no &&
+                ch.challan_no.startsWith("P-") &&
+                ch.status === "Pending",
+            );
+            const otherActiveNonDeliveredQty = activeChallansForSale
+              .filter(
+                (ch) =>
+                  ch.status !== "Delivered" &&
+                  !(ch.challan_no && ch.challan_no.startsWith("P-") && ch.status === "Pending"),
+              )
+              .reduce((sum, ch) => sum + Number(ch.quantity || 0), 0);
+            const targetPendingPQty = Math.max(
+              0,
+              newPending - otherActiveNonDeliveredQty,
+            );
+
+            if (existingPendingPRows.length > 0) {
+              // Reuse existing active Pending P- row (do not create a duplicate or delete legacy duplicates)
+              const primaryPendingP = existingPendingPRows[0];
+              if (targetPendingPQty > 0) {
+                await client.query(
+                  `UPDATE challans
+                   SET customer = $1,
+                       client_phone = $2,
+                       product = $3,
+                       batch_no = $4,
+                       quantity = $5,
+                       notes = $6,
+                       stock_category = $7,
+                       product_id = COALESCE($8, product_id),
+                       batch_id = COALESCE($9, batch_id),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = $10`,
+                  [
+                    sale.customer,
+                    sale.client_phone,
+                    sale.product,
+                    sale.batch_no,
+                    targetPendingPQty,
+                    sale.remarks || "",
+                    sale.stock_category,
+                    sale.product_id || null,
+                    sale.batch_id || null,
+                    primaryPendingP.id,
+                  ],
+                );
+              }
+            } else if (targetPendingPQty > 0) {
+              const existingCH = activeChallansForSale.find(
+                (ch) =>
+                  ch.challan_no &&
+                  (ch.challan_no.startsWith("CH-") || ch.challan_no.startsWith("CH")),
+              );
+              let pChallanNum;
+              if (existingCH) {
+                const candidate = existingCH.challan_no.replace(/^CH-?/, "P-");
+                const candidateExists = await client.query(
+                  "SELECT 1 FROM challans WHERE challan_no = $1 AND is_cancelled = FALSE",
+                  [candidate],
+                );
+                pChallanNum =
+                  candidateExists.rows.length === 0
+                    ? candidate
+                    : await getNextChallanNumber("P-", client);
+              } else {
+                pChallanNum = await getNextChallanNumber("P-", client);
+              }
+              await client.query(
+                `INSERT INTO challans
+                (product_id, batch_id, challan_no, sales_id, customer, client_phone, product, batch_no, quantity, status, created_at, notes, stock_category, is_printed, is_built, is_cancelled)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', CURRENT_DATE, $10, $11, FALSE, FALSE, FALSE)`,
+                [
+                  sale.product_id || null,
+                  sale.batch_id || null,
+                  pChallanNum,
+                  id,
+                  sale.customer,
+                  sale.client_phone,
+                  sale.product,
+                  sale.batch_no,
+                  targetPendingPQty,
+                  sale.remarks || "",
+                  sale.stock_category,
+                ],
+              );
+            }
           }
         }
       }
@@ -12765,33 +12867,76 @@ app.get("/api/daily-export/ledger/transactions", async (req, res) => {
   }
 });
 
-// Test database connection on startup
-db.query("SELECT NOW()", (err, res) => {
-  if (err) {
-    console.error("❌ Database connection failed:", err.message);
-  } else {
-    console.log("Connected to PostgreSQL at:", res.rows[0].now);
+async function startServer(port = PORT, options = {}) {
+  const useIsolatedRun = Boolean(options.force || options.db || options.deps || options.verifiers);
+  if (!useIsolatedRun && _activeHttpServer && _activeHttpServer.listening) {
+    return _activeHttpServer;
   }
-});
+  if (!useIsolatedRun && _startServerPromise) {
+    return _startServerPromise;
+  }
+
+  const launch = (async () => {
+    const initResult = await initializeServer(options);
+    console.log("Connected to PostgreSQL at:", initResult.connectedAt);
+
+    const server = await new Promise((resolve, reject) => {
+      let settled = false;
+      const httpServer = app.listen(port, () => {
+        if (settled) return;
+        settled = true;
+        console.log(`Server running on port ${port}`);
+        resolve(httpServer);
+      });
+      if (httpServer && typeof httpServer.on === "function") {
+        httpServer.on("error", (err) => {
+          if (err.code === "EADDRINUSE") {
+            console.error(
+              `❌ Port ${port} is already in use. Please stop the background process or kill port ${port}.`,
+            );
+          } else {
+            console.error("❌ Server error:", err.message);
+          }
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      }
+    });
+
+    if (!useIsolatedRun) {
+      _activeHttpServer = server;
+    }
+    return server;
+  })();
+
+  if (useIsolatedRun) {
+    return await launch;
+  }
+
+  _startServerPromise = launch;
+  try {
+    return await _startServerPromise;
+  } finally {
+    _startServerPromise = null;
+  }
+}
 
 if (require.main === module) {
-  const server = app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-  });
-
-  server.on("error", (err) => {
-    if (err.code === "EADDRINUSE") {
-      console.error(
-        `❌ Port ${PORT} is already in use. Please stop the background process or kill port ${PORT}.`,
-      );
-    } else {
-      console.error("❌ Server error:", err.message);
-    }
+  startServer(PORT).catch((err) => {
+    console.error("❌ Server startup aborted:", err.message || err);
+    process.exit(1);
   });
 }
 
 module.exports = {
   app,
+  initializeServer,
+  startServer,
+  verifyCoreRuntimeColumns,
+  verifyRequiredSchema,
+  ensureChallanNotesTable,
   isBatchSpecified,
   deductStock,
   restoreStock,
@@ -12802,4 +12947,5 @@ module.exports = {
   revertHoldStock,
   handleOrderGroupUpdate,
   reconcilePendingChallans,
+  fixMixedChallanStatuses,
 };

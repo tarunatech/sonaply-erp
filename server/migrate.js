@@ -147,6 +147,22 @@ async function columnExists(table, col) {
   return check.rows.length > 0;
 }
 
+/**
+ * Legacy All-in-One Development Migration Runner (`npm run migrate`).
+ *
+ * WARNING: UNSUITABLE FOR TARGETED PRODUCTION ROLLOUT.
+ * Steps 0-15 include legacy schema repairs, broad `UPDATE` backfills,
+ * and `DELETE` cleanups (such as Step 15 draft reconciliation / zero-qty cleanup).
+ * For production deployments, run the dedicated standalone migration scripts
+ * in exact dependency order instead:
+ *   0. core_runtime_schema.js (legacy pre-Milestone runtime columns & sales_status_check)
+ *   1. milestone1_batch_identity.js
+ *   2. step17_batch_rename_notifications.js
+ *   3. milestone2_stock_movements.js
+ *   4. milestone3_sales_returns_linking.js
+ *   5. milestone4_return_allocations.js
+ *   6. milestone5_sales_returns_cancellation.js
+ */
 async function migrate() {
   console.log('🚀 Starting database migration...');
 
@@ -859,12 +875,10 @@ async function migrate() {
     const m1Summary = await applyMilestone1Migration();
     console.log('Milestone 1 summary:', m1Summary);
 
-    console.log('Step 17: Ensuring batch_rename_history notification columns...');
-    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS product_id UUID REFERENCES products(id)');
-    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS is_consumed BOOLEAN NOT NULL DEFAULT FALSE');
-    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ');
-    await db.query('ALTER TABLE batch_rename_history ADD COLUMN IF NOT EXISTS consumed_sale_id UUID REFERENCES sales(id)');
-    await db.query('CREATE INDEX IF NOT EXISTS idx_batch_rename_history_pending ON batch_rename_history(product_id) WHERE is_consumed = FALSE');
+    console.log('Step 17: Running standalone Step 17 batch_rename_history notification schema...');
+    const { applyStep17Migration } = require('./migrations/step17_batch_rename_notifications');
+    const step17Summary = await applyStep17Migration();
+    console.log('Step 17 summary:', step17Summary);
 
     console.log('Step 18: Running Milestone 2 stock_movements ledger & sales.cancelled_qty schema...');
     const { applyMilestone2Migration } = require('./migrations/milestone2_stock_movements');
@@ -875,6 +889,11 @@ async function migrate() {
     const { applyMilestone3Migration } = require('./migrations/milestone3_sales_returns_linking');
     const m3Summary = await applyMilestone3Migration();
     console.log('Milestone 3 summary:', m3Summary);
+
+    console.log('Step 19b: Running Milestone 4 sales_return_allocations schema...');
+    const { applyMilestone4Migration } = require('./migrations/milestone4_return_allocations');
+    const m4Summary = await applyMilestone4Migration();
+    console.log('Milestone 4 summary:', m4Summary);
 
     console.log('Step 20: Running Milestone 5 sales_returns cancellation schema...');
     const { applyMilestone5Migration } = require('./migrations/milestone5_sales_returns_cancellation');
